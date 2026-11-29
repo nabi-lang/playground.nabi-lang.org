@@ -41,6 +41,7 @@ pub fn page(html: str, l: Lang) -> str {
     if l.is_en() { return html; }
     let here = "https://playground.nabi-lang.org" + path_in("/", l);
     let out = html.replace("<html lang=\"en\"", f"<html lang=\"{l.code()}\"")
+        .replace("<meta http-equiv=\"Content-Language\" content=\"en\">", f"<meta http-equiv=\"Content-Language\" content=\"{web::seo::content_language(l)}\">")
         .replace("content=\"en_US\"", f"content=\"{l.og_locale()}\"")
         .replace("<link rel=\"canonical\" href=\"https://playground.nabi-lang.org/\">", f"<link rel=\"canonical\" href=\"{here}\">")
         .replace("<meta property=\"og:url\" content=\"https://playground.nabi-lang.org/\">", f"<meta property=\"og:url\" content=\"{here}\">")
@@ -102,7 +103,8 @@ pub fn words(l: Lang) -> Words {
 /// name Nabi Playground stays in Chinese (docs/i18n/glossary-zh.md).
 pub const PIECES: [(str, str, str, str); 35] = [
     ("<title>Not found · Nabi Playground</title>", "<title>찾을 수 없음 · Nabi 플레이그라운드</title>", "<title>找不到页面 · Nabi Playground</title>", "<title>找不到頁面 · Nabi Playground</title>"),
-    ("<title>Nabi Playground</title>", "<title>Nabi 플레이그라운드</title>", "<title>Nabi Playground</title>", "<title>Nabi Playground</title>"),
+    // the Chinese titles say what the page is in Chinese too, as Baidu ranks by them
+    ("<title>Nabi Playground</title>", "<title>Nabi 플레이그라운드</title>", "<title>Nabi Playground：在浏览器中编写并运行 Nabi 程序</title>", "<title>Nabi Playground：在瀏覽器中撰寫並執行 Nabi 程式</title>"),
     ("content=\"Nabi Playground\"", "content=\"Nabi 플레이그라운드\"", "content=\"Nabi Playground\"", "content=\"Nabi Playground\""),
     ("<h1 class=\"sr-only\">Nabi Playground</h1>", "<h1 class=\"sr-only\">Nabi 플레이그라운드</h1>", "<h1 class=\"sr-only\">Nabi Playground</h1>", "<h1 class=\"sr-only\">Nabi Playground</h1>"),
     ("content=\"Write Nabi in the browser and run it: the server compiles it to WebAssembly, your browser runs it.\"",
