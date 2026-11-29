@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-<url><loc>https://playground.nabi-lang.org/</loc></url>
-<url><loc>https://playground.nabi-lang.org/ko</loc></url>
-<url><loc>https://playground.nabi-lang.org/zh-hans</loc></url>
-<url><loc>https://playground.nabi-lang.org/zh-hant</loc></url>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+<url><loc>https://playground.nabi-lang.org/</loc><xhtml:link rel="alternate" hreflang="en" href="https://playground.nabi-lang.org/"/><xhtml:link rel="alternate" hreflang="ko" href="https://playground.nabi-lang.org/ko"/><xhtml:link rel="alternate" hreflang="zh-Hans" href="https://playground.nabi-lang.org/zh-hans"/><xhtml:link rel="alternate" hreflang="zh-Hant" href="https://playground.nabi-lang.org/zh-hant"/><xhtml:link rel="alternate" hreflang="x-default" href="https://playground.nabi-lang.org/"/></url>
+<url><loc>https://playground.nabi-lang.org/ko</loc><xhtml:link rel="alternate" hreflang="en" href="https://playground.nabi-lang.org/"/><xhtml:link rel="alternate" hreflang="ko" href="https://playground.nabi-lang.org/ko"/><xhtml:link rel="alternate" hreflang="zh-Hans" href="https://playground.nabi-lang.org/zh-hans"/><xhtml:link rel="alternate" hreflang="zh-Hant" href="https://playground.nabi-lang.org/zh-hant"/><xhtml:link rel="alternate" hreflang="x-default" href="https://playground.nabi-lang.org/"/></url>
+<url><loc>https://playground.nabi-lang.org/zh-hans</loc><xhtml:link rel="alternate" hreflang="en" href="https://playground.nabi-lang.org/"/><xhtml:link rel="alternate" hreflang="ko" href="https://playground.nabi-lang.org/ko"/><xhtml:link rel="alternate" hreflang="zh-Hans" href="https://playground.nabi-lang.org/zh-hans"/><xhtml:link rel="alternate" hreflang="zh-Hant" href="https://playground.nabi-lang.org/zh-hant"/><xhtml:link rel="alternate" hreflang="x-default" href="https://playground.nabi-lang.org/"/></url>
+<url><loc>https://playground.nabi-lang.org/zh-hant</loc><xhtml:link rel="alternate" hreflang="en" href="https://playground.nabi-lang.org/"/><xhtml:link rel="alternate" hreflang="ko" href="https://playground.nabi-lang.org/ko"/><xhtml:link rel="alternate" hreflang="zh-Hans" href="https://playground.nabi-lang.org/zh-hans"/><xhtml:link rel="alternate" hreflang="zh-Hant" href="https://playground.nabi-lang.org/zh-hant"/><xhtml:link rel="alternate" hreflang="x-default" href="https://playground.nabi-lang.org/"/></url>
 </urlset>

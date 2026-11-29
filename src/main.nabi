@@ -81,6 +81,7 @@ mod lsp;
 use core::crypto::HashAlgorithm;
 use std::env;
 use std::fs;
+use std::nabion;
 use std::net;
 use std::net::TcpStream;
 use std::process;
@@ -170,6 +171,22 @@ struct Cfg {
     /// The examples this server cannot build, `,` joined (examples_off):
     /// the page's nabi-examples-off meta.
     examples_off: str = "";
+    /// The search consoles' verification tags (verify.nabion), every
+    /// page's.
+    verify: str = "";
+}
+
+/// verify.nabion, built in: the search consoles' codes, a `<meta name>`
+/// of web::seo::VERIFY to its code.
+const VERIFY: str = include_str!("../verify.nabion");
+
+/// The tags of verify.nabion (`text`); a name no console uses is an
+/// error, so a misspelt one is not left verifying nothing.
+fn verify_tags(text: str) throws -> str {
+    let codes: Dict<str, str> = try nabion::from_str(text) catch e { throw ValueError::new(f"verify.nabion: {e}"); };
+    let unknown = web::seo::unknown_verify(codes);
+    if !unknown.is_empty() { throw ValueError::new(f"verify.nabion: no search console uses {unknown.join(", ")}; write one of {web::seo::VERIFY.join(", ")}"); }
+    web::seo::verify_meta(codes)
 }
 
 fn setting(k: str, dflt: str) -> str {
@@ -221,7 +238,7 @@ fn load_cfg() throws -> Cfg {
     let lsp_rate = try setting("PLAY_LSP_RATE", "60").parse::<i64>();
     let deps = setting("PLAY_DEPS", "");
     let packages = setting("PLAY_PACKAGES", packages_of(deps));
-    Cfg { addr: setting("PLAY_ADDR", "127.0.0.1:8405"), nabic: nabic, nabi: setting("PLAY_NABI", find_nabi(nabic)), nabils: setting("PLAY_NABILS", find_nabils(nabic)), site: setting("PLAY_SITE", "../nabi-lang.org/static"), mjs: mjs, wrap: try env::var("PLAY_WRAP") catch _ { "" }, work: work, jobs: jobs, timeout: timeout, rate: rate, client_header: setting("PLAY_CLIENT_HEADER", "").to_lowercase(), shares: setting("PLAY_SHARES", work + "/shares"), takedown: setting("PLAY_TAKEDOWN", setting("PLAY_SHARES", work + "/shares") + "/takedown"), lsp_rate: lsp_rate, share_rate: share_rate, share_max: share_max, queue: queue, deps: deps, packages: packages, examples_off: examples_off(deps, packages), og: og_version(["static", setting("PLAY_SITE", "../nabi-lang.org/static")]), release: nabic_release(nabic), ts: ts_versions() }
+    Cfg { addr: setting("PLAY_ADDR", "127.0.0.1:8405"), nabic: nabic, nabi: setting("PLAY_NABI", find_nabi(nabic)), nabils: setting("PLAY_NABILS", find_nabils(nabic)), site: setting("PLAY_SITE", "../nabi-lang.org/static"), mjs: mjs, wrap: try env::var("PLAY_WRAP") catch _ { "" }, work: work, jobs: jobs, timeout: timeout, rate: rate, client_header: setting("PLAY_CLIENT_HEADER", "").to_lowercase(), shares: setting("PLAY_SHARES", work + "/shares"), takedown: setting("PLAY_TAKEDOWN", setting("PLAY_SHARES", work + "/shares") + "/takedown"), lsp_rate: lsp_rate, share_rate: share_rate, share_max: share_max, queue: queue, deps: deps, packages: packages, examples_off: examples_off(deps, packages), og: og_version(["static", setting("PLAY_SITE", "../nabi-lang.org/static")]), release: nabic_release(nabic), ts: ts_versions(), verify: try verify_tags(VERIFY) }
 }
 
 /// The packages warm.sh built into `deps` (its `packages` file, when
@@ -1155,7 +1172,7 @@ fn page_in(cfg: Cfg, path: str, at: str, l: Lang) -> Resp | none {
 /// A page's markup with everything filled in (page_in).
 fn page_text(cfg: Cfg, html: str, at: str, l: Lang) -> str {
     let local = lang::page(html, l).replace("<!--play:langs-->", lang::switch(at, l)).replace("<!--play:lang-menu-->", lang::menu(at, l)).replace("<!--play:packages-->", packages_note(cfg, l));
-    stamp(cfg, fill(local.replace("og.png?v=dev", "og.png?v=" + cfg.og).replace("nabi dev →", f"nabi {cfg.release} →"), l))
+    stamp(cfg, fill(local.replace("<!--play:verify-->\n", cfg.verify).replace("og.png?v=dev", "og.png?v=" + cfg.og).replace("nabi dev →", f"nabi {cfg.release} →"), l))
 }
 
 /// The stylesheets and scripts a page names, as `"/x?v=<version>"`, so
@@ -1655,8 +1672,21 @@ fn translated_pages() {
         let nf = not_found_in(cfg, "/" + l.slug() + "/nope", l);
         expect(nf.status == 404 && body_of(nf).contains(f"<html lang=\"{code}\"") && body_of(nf).contains(l.words().not_found) && body_of(nf).contains("返回 Playground"), code);
     }
+    expect(hans.contains("<meta http-equiv=\"Content-Language\" content=\"zh-CN\">") && hans.contains("<title>Nabi Playground：在浏览器中编写并运行 Nabi 程序</title>") && hant.contains("content=\"zh-TW\">") && ko.contains("<meta http-equiv=\"Content-Language\" content=\"ko\">") && en.contains("content=\"en\">"), "content language, chinese titles");
+    expect(!en.contains("<!--play:verify-->") && !en.contains("-verification"), "no codes, no tags");
+    cfg.verify = "<meta name=\"yandex-verification\" content=\"y\">\n";
+    expect(body_of(page_in(cfg, "static/index.html", "/", Lang::ZhHant) ?? panic("zh-Hant")).contains("<meta name=\"yandex-verification\" content=\"y\">\n"), "tags");
     cfg.deps = "";
     expect(!body_of(page_resp(cfg, "static/index.html") ?? panic("en")).contains("Official packages"), "no packages, no list");
+}
+
+#[test]
+fn verification() {
+    expect((try verify_tags(VERIFY) catch e { panic(f"{e}"); }) == "", "verify.nabion sets none yet");
+    let t = try verify_tags("{ \"baidu-site-verification\": \"codeva-1\" }") catch e { panic(f"{e}"); };
+    expect(t == "<meta name=\"baidu-site-verification\" content=\"codeva-1\">\n", t);
+    let bad = try verify_tags("{ \"baidu-verification\": \"x\" }") catch e { f"{e}" };
+    expect(bad.contains("baidu-site-verification") && bad.contains("no search console uses baidu-verification"), bad);
 }
 
 /// The picker leaves out the examples whose packages are not here.

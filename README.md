@@ -69,6 +69,24 @@ git commit -am "chore: bump the web kit"
 
 `static/index.html` points og:image and twitter:image at `og.png?v=dev`; the server puts the first 10 hex digits of og.png's SHA-256 (hashed at start) in place of `dev`, so a new image is a new URL. Pages name their stylesheets and scripts the same way (`/play.js?v=<first 10 hex digits of its SHA-256>`, filled in per request). A file asked for by its current `?v=` is cached for a year (`immutable`); a page for five minutes; anything else is revalidated each time. Every file answer carries an ETag of its content and answers `If-None-Match` with 304. When only a page's text changes, the cached card stays: re-scrape it with the [Facebook Sharing Debugger](https://developers.facebook.com/tools/debug/), the [LinkedIn Post Inspector](https://www.linkedin.com/post-inspector/) or Kakao's [sharing debugger](https://developers.kakao.com/tool/debugger/sharing) (clear the cache); X has no tool and refreshes in about 7 days.
 
+## Search engines
+
+Each page says its language in `<meta http-equiv="Content-Language">` (`zh-CN`, `zh-TW` for Chinese; `src/lang.nabi`) for Baidu and Bing, and the Chinese titles say in Chinese what the page is. `static/sitemap.xml` lists the four pages, each naming the others (`xhtml:link`, `x-default` on the English one), as their hreflang links do; `/p/<id>` pages are noindex.
+
+The search consoles verify the host by a `<meta>` tag on its home page. Their codes go in `verify.nabion`, a tag name to the code of the console's "HTML tag" method; the server builds the file in and puts the tags on every page, at `<!--play:verify-->` in `static/index.html`. Empty, no tags.
+
+```nabion
+{
+    "google-site-verification": "<Google Search Console code>",
+    "msvalidate.01": "<Bing Webmaster Tools code>",
+    "naver-site-verification": "<Naver Search Advisor code>",
+    "baidu-site-verification": "<Baidu Ziyuan code>",
+    "yandex-verification": "<Yandex Webmaster code>",
+}
+```
+
+A name not in the list stops the server at start (`web::seo::VERIFY`). The change reaches the live site with the next deploy; then press Verify in the console, and submit `https://playground.nabi-lang.org/sitemap.xml` there.
+
 ## Settings
 
 Environment variables:
@@ -154,6 +172,7 @@ Requests to take a link down (code that is not the sharer's to share, personal d
 |---|---|
 | `src/main.nabi` | Settings, compile, format and language API (job dir, sandbox, time limit, cache, rate limit), modules by key, share links and takedowns, health, static files, the kit's files and markup, the 404 page |
 | `src/lsp.nabi` | `/api/lsp`'s JSON and the nabils session it runs |
+| `verify.nabion` | The search consoles' verification codes (Search engines) |
 | `src/lang.nabi` | The translated pages: `/ko`, `/zh-hans` and `/zh-hant` addresses, the language menu, and the markup's words in each language |
 | `static/` | `index.html`, `404.html`, `play.tsx`, its editor (`editor/`, see Editor) and its `ui/*.tsx` components (`ui/text.ts`: the script's words in English, Korean and both Chinese variants), `highlight.ts` (tree-sitter), `run.ts` (the worker), `play.css`, `examples/*.nabi`, `og.png` |
 | `web/` | the web kit (submodule): `nabi.css`, `theme.js`, the marks and icons, and the `web` library (HTTP, addresses) |

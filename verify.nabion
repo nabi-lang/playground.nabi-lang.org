@@ -1,0 +1,6 @@
+// Search console verification, built into the server (src/main.nabi):
+// a <meta name> to its code, written on every page. The names:
+// "google-site-verification", "msvalidate.01" (Bing),
+// "naver-site-verification", "baidu-site-verification",
+// "yandex-verification".
+{}
