@@ -1682,7 +1682,7 @@ fn translated_pages() {
 
 #[test]
 fn verification() {
-    expect((try verify_tags(VERIFY) catch e { panic(f"{e}"); }).contains("<meta name=\"google-site-verification\""), "verify.nabion: its tags");
+    expect((try verify_tags(VERIFY) catch e { panic(f"{e}"); }) == "", "verify.nabion sets none yet");
     let t = try verify_tags("{ \"baidu-site-verification\": \"codeva-1\" }") catch e { panic(f"{e}"); };
     expect(t == "<meta name=\"baidu-site-verification\" content=\"codeva-1\">\n", t);
     let bad = try verify_tags("{ \"baidu-verification\": \"x\" }") catch e { f"{e}" };
