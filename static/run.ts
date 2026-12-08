@@ -2,6 +2,11 @@
 // freeze it: output goes back line by line, then the exit code. Past
 // what the page shows, output is dropped here, so a program that
 // prints forever cannot flood the page with messages.
+//
+// Where the engine has JSPI, `app.run()` runs the program on the
+// worker's event loop: a sleep waits on a timer instead of spinning,
+// and `std::js::call` reaches FUNCTIONS. Without it `run()` is the old
+// one-call `main()`, and `std::js` is `Unsupported`.
 import { load } from "/nabi.mjs";
 
 // What the page sends: the module, and how much output it still shows.
@@ -76,6 +81,16 @@ interface WorkerScope {
 }
 declare const self: WorkerScope;
 
+// What `std::js::call(name, arg)` can call: text in, text out.
+const FUNCTIONS: Record<string, (arg: string) => string> = {
+  echo: (arg) => arg,
+  language: () => navigator.language,
+};
+
+// Programs have no network: `std::js::fetch` fails, so a shared program
+// cannot call this site's API (or anything else) as its visitor.
+globalThis.fetch = () => Promise.reject(new Error("no network in the playground"));
+
 self.onmessage = async ({ data: { wasm, lines, chars, stdin } }) => {
   const dec = [new TextDecoder(), new TextDecoder()] as const;
   const send = (fd: number, bytes: Uint8Array): void => {
@@ -92,8 +107,9 @@ self.onmessage = async ({ data: { wasm, lines, chars, stdin } }) => {
   });
   const write = (fd: number, bytes: Uint8Array): void => { if (fd === 2) send(2, bytes); else out.push(bytes); };
   try {
-    const app = await load(wasm, { args: ["main"], env: { NABI_JUPYTER: "1" }, write, stdin: new TextEncoder().encode(stdin) });
-    const code = app.main();
+    const app = await load(wasm, { args: ["main"], env: { NABI_JUPYTER: "1" }, write, stdin: new TextEncoder().encode(stdin), functions: FUNCTIONS });
+    // A nabi.mjs older than 0.1.14 has no run().
+    const code = app.run ? await app.run() : app.main();
     out.end();
     self.postMessage({ code });
   } catch (e) {
