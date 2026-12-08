@@ -47,7 +47,7 @@ mkdir -p "$2"
 out=$(cd "$2" && pwd)
 mkdir -p "$w/play/src"
 printf 'fn main() {}\n' > "$w/play/src/main.nabi"
-allow=${PLAY_ALLOW:-json toml regex linalg autodiff special signal units stats csv table plot ode optimize interpolate sparse spatial}
+allow=${PLAY_ALLOW:-json toml regex linalg autodiff special signal units stats csv table plot ode optimize interpolate sparse spatial yaml compress uuid log}
 {
   printf 'Package {\n    name: "play",\n    version: "0.1.0",\n    deps: {\n'
   if [ $# -eq 3 ]; then
