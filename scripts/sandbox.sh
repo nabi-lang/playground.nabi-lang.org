@@ -81,7 +81,15 @@ set -- prlimit --as=17179869184 --cpu=60 --fsize=67108864 --core=0 -- \
     --bind "$job" "$job" --chdir "$job" \
     -- "$root/bin/$tool" "$@"
 if has_scope; then
-  exec systemd-run --user --scope --quiet --collect \
+  set -- systemd-run --user --scope --quiet --collect \
     -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$pids" -- "$@"
+fi
+# --die-with-parent follows the thread that started bwrap, not its
+# process: a nabils session outlives the server thread that started it,
+# so this shell stays as bwrap's parent (killing it still ends the
+# sandbox).
+if [ "$tool" = nabils ]; then
+  "$@"
+  exit
 fi
 exec "$@"
