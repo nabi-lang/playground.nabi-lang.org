@@ -1,0 +1,132 @@
+// A program's files in one text, as the page sends them and a share
+// stores them: main.nabi's text, then each other file after a line of
+// its own, `-- util.nabi --`. A program of one file is just its text, so
+// a one-file body, share or link means what it always did.
+
+use std::fs;
+
+/// The most files a program may have.
+pub const MAX_FILES: usize = 16;
+/// The longest file name, directories included.
+pub const MAX_NAME: usize = 64;
+/// The first file, where the program starts.
+pub const MAIN: str = "main.nabi";
+
+/// Whether `n` is a file name a program may use: a module's file, with
+/// at most one directory (`util.nabi`, `util/math.nabi`). Nothing in it
+/// can leave the job directory or name one of the tools' own files.
+pub fn valid_name(n: str) -> bool {
+    if n.len() > MAX_NAME || !n.ends_with(".nabi") { return false; }
+    let stem = n[:n.len() - ".nabi".len()];
+    let parts = 0usize;
+    for p in stem.split("/") {
+        parts += 1;
+        if p.is_empty() || parts > 2 { return false; }
+        let first = true;
+        for c in p.chars() {
+            let ok = (c >= 'a' && c <= 'z') || c == '_' || (!first && c >= '0' && c <= '9');
+            if !ok { return false; }
+            first = false;
+        }
+    }
+    true
+}
+
+/// The file `line` starts (`-- util.nabi --`), or none.
+pub fn header(line: str) -> str | none {
+    let l = line.trim_end_matches("\r");
+    if !l.starts_with("-- ") || !l.ends_with(" --") || l.len() < 7 { return none; }
+    let n = l[3:l.len() - 3];
+    if valid_name(n) { n } else { none }
+}
+
+/// The files of `src`, main.nabi first, or what is wrong with them.
+pub fn split(src: str) -> List<(str, str)> | str {
+    let out: List<(str, str)> = List::new();
+    let name = MAIN;
+    let text = StrBuf::new();
+    let explicit = false;
+    let at = 0usize;
+    while at < src.len() {
+        let end = if let k: usize = src[at:].find("\n") { at + k + 1 } else { src.len() };
+        let line = src[at:end];
+        at = end;
+        if let n: str = header(line.trim_end_matches("\n")) {
+            let t = text.to_str();
+            // Text before the first header is main.nabi; none at all,
+            // and the first header names it.
+            if !(out.is_empty() && name == MAIN && !explicit && t.is_empty()) { out.push((name, t)); }
+            else { explicit = true; }
+            name = n;
+            text = StrBuf::new();
+            continue;
+        }
+        text.push_str(line);
+    }
+    out.push((name, text.to_str()));
+    if out[0].0 != MAIN { return f"the first file must be {MAIN}; put `-- {MAIN} --` (or nothing) before its code"; }
+    if out.len() > MAX_FILES { return f"a program here has at most {MAX_FILES} files; this one has {out.len()}: merge some of them"; }
+    let seen: List<str> = List::new();
+    for (n, _) in out {
+        if seen.contains(n) { return f"`{n}` is there twice; give each file its own name"; }
+        seen.push(n);
+    }
+    out
+}
+
+/// `files` as one text (split's inverse). One file is its text as it
+/// is; with more, each text ends with a newline before the next header.
+pub fn join(files: List<(str, str)>) -> str {
+    if files.len() == 1 && files[0].0 == MAIN { return files[0].1; }
+    let out = StrBuf::new();
+    for (n, t) in files {
+        if out.len() > 0 || n != MAIN { out.push_str(f"-- {n} --\n"); }
+        out.push_str(t);
+        if !t.is_empty() && !t.ends_with("\n") { out.push('\n'); }
+    }
+    out.to_str()
+}
+
+/// Writes `files` into `dir`, making the directories they name.
+pub fn write(dir: str, files: List<(str, str)>) throws (IoError) {
+    for (n, t) in files {
+        if let k: usize = n.find("/") { try fs::create_dir_all(dir + "/" + n[:k]); }
+        try fs::write(dir + "/" + n, t);
+    }
+}
+
+#[test]
+fn names() {
+    for n in ["main.nabi", "util.nabi", "a_b2.nabi", "util/math.nabi", "_x.nabi"] { expect(valid_name(n), n); }
+    for n in ["Main.nabi", "util.rs", "../x.nabi", "/x.nabi", "a/b/c.nabi", "a//b.nabi", ".nabi", "2x.nabi", "a b.nabi", "tool.log", "util/.nabi", "x.nabi/y.nabi"] {
+        expect(!valid_name(n), n);
+    }
+    expect((header("-- util.nabi --") ?? "") == "util.nabi" && (header("-- util.nabi --\r") ?? "") == "util.nabi", "header");
+    expect(header("-- ../x.nabi --") is none && header("--  --") is none && header("// -- util.nabi --") is none, "not a header");
+}
+
+#[test]
+fn split_and_join() {
+    let one = "fn main() {}";
+    let a = split(one);
+    expect(if let f: List<(str, str)> = a { f.len() == 1 && f[0].0 == MAIN && f[0].1 == one } else { false }, "one file as is");
+    expect(if let f: List<(str, str)> = a { join(f) == one } else { false }, "one file joins as is");
+    let two = "mod util;\nfn main() {}\n-- util.nabi --\npub fn f() {}\n-- util/x.nabi --\n";
+    let b = split(two);
+    let ok = if let f: List<(str, str)> = b { f.len() == 3 && f[0].1 == "mod util;\nfn main() {}\n" && f[1].0 == "util.nabi" && f[1].1 == "pub fn f() {}\n" && f[2].0 == "util/x.nabi" && f[2].1 == "" && join(f) == two } else { false };
+    expect(ok, "three files round trip");
+    let named = split("-- main.nabi --\nfn main() {}\n-- b.nabi --\nx\n");
+    expect(if let f: List<(str, str)> = named { f.len() == 2 && f[0].1 == "fn main() {}\n" } else { false }, "main.nabi named first");
+    expect(split("-- b.nabi --\nx\n") is str, "no main.nabi");
+    expect(split("fn main() {}\n-- b.nabi --\n-- b.nabi --\n") is str, "twice");
+    expect(split("x\n-- main.nabi --\ny\n") is str, "main.nabi twice");
+    let many = StrBuf::new();
+    for k in 0..MAX_FILES { many.push_str(f"-- f{k}.nabi --\n"); }
+    expect(split("fn main() {}\n" + many.to_str()) is str, "too many");
+    expect(join([("main.nabi", "a"), ("b.nabi", "b")]) == "a\n-- b.nabi --\nb\n", "newlines added");
+}
+
+#[cfg(test)]
+fn expect(ok: bool, what: str) {
+    if !ok { panic(what); }
+}

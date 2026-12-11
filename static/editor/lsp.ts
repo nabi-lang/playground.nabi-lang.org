@@ -24,9 +24,19 @@ export function offset(state: EditorState, p: Position): number {
   return Math.min(line.from + Math.max(p.character, 0), line.to);
 }
 
-// Answers kept until the next edit: hovering off a name and back asks
-// nothing again.
-function remembered(transport: Transport): (r: Request, state: EditorState, pos: number, signal: AbortSignal) => Promise<unknown> {
+/** The program around the editor's file: view.ts gives it. */
+export interface Context {
+  /** Every file in one text (core/files.ts). */
+  program(): string;
+  /** The file the editor shows. */
+  file(): string;
+  /** Shows `file` with `from`..`to` selected; false when there is no such file. */
+  jump(file: string, from: Position, to: Position): boolean;
+}
+
+// Answers kept until the next edit (of the file shown): hovering off a
+// name and back asks nothing again.
+function remembered(transport: Transport, cx: Context): (r: Request, state: EditorState, pos: number, signal: AbortSignal) => Promise<unknown> {
   let doc: unknown = null;
   let seen = new Map<string, unknown>();
   return async (r, state, pos, signal) => {
@@ -34,7 +44,7 @@ function remembered(transport: Transport): (r: Request, state: EditorState, pos:
     const at = position(state, pos);
     const key = `${r}:${at.line}:${at.character}`;
     if (seen.has(key)) return seen.get(key);
-    const v = await transport.ask(r, state.doc.toString(), at, signal);
+    const v = await transport.ask(r, cx.program(), cx.file(), at, signal);
     if (!signal.aborted && doc === state.doc) seen.set(key, v);
     return v;
   };
@@ -180,13 +190,19 @@ function hover(ask: ReturnType<typeof remembered>): Extension {
 interface Location { uri?: string; targetUri?: string; range?: Range; targetSelectionRange?: Range }
 interface Range { start: Position; end: Position }
 
-/** Jumps to the definition of the name at `pos`, when it is in main.nabi. */
-async function define(view: EditorView, pos: number, ask: ReturnType<typeof remembered>): Promise<boolean> {
+/**
+ * Jumps to the definition of the name at `pos`, when it is in one of the
+ * program's files (the server names them by name: `util.nabi`).
+ */
+async function define(view: EditorView, pos: number, ask: ReturnType<typeof remembered>, cx: Context): Promise<boolean> {
   const state = view.state;
+  const here = cx.file();
   const r = (await ask("definition", state, pos, new AbortController().signal)) as Location | Location[] | null;
   const loc = Array.isArray(r) ? r[0] : r;
   const range = loc?.targetSelectionRange ?? loc?.range;
-  if (!loc || !range || (loc.uri ?? loc.targetUri) !== "main.nabi" || view.state.doc !== state.doc) return false;
+  const file = loc?.uri ?? loc?.targetUri;
+  if (!loc || !range || !file || view.state.doc !== state.doc) return false;
+  if (file !== here) return cx.jump(file, range.start, range.end);
   const from = offset(state, range.start), to = offset(state, range.end);
   const line = state.doc.lineAt(from);
   view.dispatch({
@@ -203,13 +219,13 @@ async function define(view: EditorView, pos: number, ask: ReturnType<typeof reme
  * definition on F12 or a Ctrl/⌘-click on a name (elsewhere such a
  * click adds a cursor, as CodeMirror does).
  */
-export function language(transport: Transport): Extension {
-  const ask = remembered(transport);
+export function language(transport: Transport, cx: Context): Extension {
+  const ask = remembered(transport, cx);
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   return [
     completion(ask),
     hover(ask),
-    Prec.high(keymap.of([{ key: "F12", run: (v) => { void define(v, v.state.selection.main.head, ask); return true; } }])),
+    Prec.high(keymap.of([{ key: "F12", run: (v) => { void define(v, v.state.selection.main.head, ask, cx); return true; } }])),
     Prec.high(EditorView.domEventHandlers({
       mousedown(ev, view) {
         if (ev.button !== 0 || !(mac ? ev.metaKey : ev.ctrlKey) || ev.altKey || ev.shiftKey) return false;
@@ -217,7 +233,7 @@ export function language(transport: Transport): Extension {
         const word = pos === null ? null : view.state.wordAt(pos);
         if (pos === null || !word) return false;
         ev.preventDefault();
-        void define(view, pos, ask);
+        void define(view, pos, ask, cx);
         return true;
       },
     })),

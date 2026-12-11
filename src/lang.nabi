@@ -1,6 +1,7 @@
 // The page in each language: `/ko`, `/zh-hans`, `/zh-hant`, their
-// `/p/<id>` pages and the 404s under them are static/index.html and
-// static/404.html with each English piece below replaced, longest first
+// `/p/<id>` and `/embed` pages and the 404s under them are
+// static/index.html, static/embed.html and static/404.html with each
+// English piece below replaced, longest first
 // where one holds another. The script's own words are in
 // static/ui/text.ts.
 
@@ -68,6 +69,8 @@ pub struct Words {
     pub packages: str;
     pub sep: str;
     pub stop: str;
+    /// The toolchain picker's name.
+    pub toolchain: str;
 }
 
 pub fn words(l: Lang) -> Words {
@@ -76,32 +79,32 @@ pub fn words(l: Lang) -> Words {
             no_page: "There is no page at this address.", back: "Back to the playground",
             gone_title: "Link removed · Nabi Playground", gone: "Link removed", gone_plain: "This link was taken down.",
             gone_pre: "The code at this link was taken down. Questions go to ", gone_post: ".",
-            packages: " Official packages are ready to use: ", sep: ", ", stop: ".",
+            packages: " Official packages are ready to use: ", sep: ", ", stop: ".", toolchain: "Toolchain",
         },
         Lang::Ko => Words {
             no_page: "이 주소에는 페이지가 없습니다.", back: "플레이그라운드로 돌아가기",
             gone_title: "내려진 링크 · Nabi 플레이그라운드", gone: "내려진 링크", gone_plain: "이 링크는 내려졌습니다.",
             gone_pre: "이 링크의 코드는 요청에 따라 내려졌습니다. 문의는 ", gone_post: "로 보내 주세요.",
-            packages: " 공식 패키지를 바로 쓸 수 있습니다: ", sep: ", ", stop: ".",
+            packages: " 공식 패키지를 바로 쓸 수 있습니다: ", sep: ", ", stop: ".", toolchain: "툴체인",
         },
         Lang::ZhHans => Words {
             no_page: "此地址没有页面。", back: "返回 Playground",
             gone_title: "链接已撤下 · Nabi Playground", gone: "链接已撤下", gone_plain: "此链接已被撤下。",
             gone_pre: "此链接中的代码已应要求撤下。如有疑问，请发邮件至 ", gone_post: "。",
-            packages: "可以直接使用以下官方包：", sep: "、", stop: "。",
+            packages: "可以直接使用以下官方包：", sep: "、", stop: "。", toolchain: "工具链",
         },
         Lang::ZhHant => Words {
             no_page: "此網址沒有頁面。", back: "返回 Playground",
             gone_title: "連結已撤下 · Nabi Playground", gone: "連結已撤下", gone_plain: "此連結已被撤下。",
             gone_pre: "此連結中的程式碼已應要求撤下。如有疑問，請寄信至 ", gone_post: "。",
-            packages: "可以直接使用以下官方套件：", sep: "、", stop: "。",
+            packages: "可以直接使用以下官方套件：", sep: "、", stop: "。", toolchain: "工具鏈",
         },
     }
 }
 
 /// English piece; Korean, Simplified and Traditional Chinese pieces. The
 /// name Nabi Playground stays in Chinese (docs/i18n/glossary-zh.md).
-pub const PIECES: [(str, str, str, str); 35] = [
+pub const PIECES: [(str, str, str, str); 40] = [
     ("<title>Not found · Nabi Playground</title>", "<title>찾을 수 없음 · Nabi 플레이그라운드</title>", "<title>找不到页面 · Nabi Playground</title>", "<title>找不到頁面 · Nabi Playground</title>"),
     // the Chinese titles say what the page is in Chinese too, as Baidu ranks by them
     ("<title>Nabi Playground</title>", "<title>Nabi 플레이그라운드</title>", "<title>Nabi Playground：在浏览器中编写并运行 Nabi 程序</title>", "<title>Nabi Playground：在瀏覽器中撰寫並執行 Nabi 程式</title>"),
@@ -146,18 +149,24 @@ pub const PIECES: [(str, str, str, str); 35] = [
     ("id=\"copy-out\" disabled>Copy<", "id=\"copy-out\" disabled>복사<", "id=\"copy-out\" disabled>复制<", "id=\"copy-out\" disabled>複製<"),
     ("id=\"clear\">Clear<", "id=\"clear\">지우기<", "id=\"clear\">清空<", "id=\"clear\">清除<"),
     ("aria-label=\"Program output\"", "aria-label=\"프로그램 출력\"", "aria-label=\"程序输出\"", "aria-label=\"程式輸出\""),
-    (">Compiled to WebAssembly on the server, run in your browser. One file of up to 64 KiB; no files, network or threads; a run stops after 10 s. Your code stays in this browser until you press Share, which stores a copy on the server for a short link.<",
-        ">서버에서 WebAssembly로 컴파일하고 브라우저에서 실행합니다. 64 KiB까지의 파일 하나이며, 파일·네트워크·스레드는 쓸 수 없고, 실행은 10초 뒤에 멈춥니다. 코드는 공유를 누르기 전까지 이 브라우저에만 남고, 공유를 누르면 짧은 링크를 위해 서버에 사본이 저장됩니다.<",
-        ">在服务器上编译为 WebAssembly，在你的浏览器中运行。只能是一个不超过 64 KiB 的文件；不能使用文件、网络或线程；运行 10 秒后停止。按下“分享”之前，代码只保存在此浏览器中；分享时，服务器会存一份副本，用于生成短链接。<",
-        ">在伺服器上編譯為 WebAssembly，在你的瀏覽器中執行。只能是一個不超過 64 KiB 的檔案；不能使用檔案、網路或執行緒；執行 10 秒後停止。按下「分享」之前，程式碼只保存在此瀏覽器中；分享時，伺服器會存一份副本，用於產生短網址。<"),
+    (">Compiled to WebAssembly on the server, run in your browser. Up to 16 files (64 KiB in all; add one with +, load it with <code>mod name;</code>); no file access, network or threads; a run stops after 10 s. Your code stays in this browser until you press Share, which stores a copy on the server for a short link.<",
+        ">서버에서 WebAssembly로 컴파일하고 브라우저에서 실행합니다. 파일은 16개까지 쓸 수 있고(모두 합쳐 64 KiB, +로 추가하고 <code>mod name;</code>으로 불러옵니다), 파일 접근·네트워크·스레드는 쓸 수 없으며, 실행은 10초 뒤에 멈춥니다. 코드는 공유를 누르기 전까지 이 브라우저에만 남고, 공유를 누르면 짧은 링크를 위해 서버에 사본이 저장됩니다.<",
+        ">在服务器上编译为 WebAssembly，在你的浏览器中运行。最多 16 个文件（合计不超过 64 KiB；用 + 添加，用 <code>mod name;</code> 加载）；不能访问文件、网络或线程；运行 10 秒后停止。按下“分享”之前，代码只保存在此浏览器中；分享时，服务器会存一份副本，用于生成短链接。<",
+        ">在伺服器上編譯為 WebAssembly，在你的瀏覽器中執行。最多 16 個檔案（合計不超過 64 KiB；用 + 新增，用 <code>mod name;</code> 載入）；不能存取檔案、網路或執行緒；執行 10 秒後停止。按下「分享」之前，程式碼只保存在此瀏覽器中；分享時，伺服器會存一份副本，用於產生短網址。<"),
+    ("aria-label=\"Files\"", "aria-label=\"파일\"", "aria-label=\"文件\"", "aria-label=\"檔案\""),
+    ("aria-label=\"Compiler stages\"", "aria-label=\"컴파일 단계\"", "aria-label=\"编译阶段\"", "aria-label=\"編譯階段\""),
+    ("aria-label=\"Compiler output\"", "aria-label=\"컴파일러 출력\"", "aria-label=\"编译器输出\"", "aria-label=\"編譯器輸出\""),
+    (">Open in the playground<", ">플레이그라운드에서 열기<", ">在 Playground 中打开<", ">在 Playground 中開啟<"),
+    ("aria-label=\"Nabi Playground\"", "aria-label=\"Nabi 플레이그라운드\"", "aria-label=\"Nabi Playground\"", "aria-label=\"Nabi Playground\""),
 ];
 
 #[test]
 fn every_piece_is_on_a_page() {
     let index = try std::fs::read_to_str("static/index.html") catch e { panic(f"{e}"); };
     let lost = try std::fs::read_to_str("static/404.html") catch e { panic(f"{e}"); };
+    let embed = try std::fs::read_to_str("static/embed.html") catch e { panic(f"{e}"); };
     for (en, _, _, _) in PIECES {
-        if !index.contains(en) && !lost.contains(en) { panic(f"not on a page: {en}"); }
+        if !index.contains(en) && !lost.contains(en) && !embed.contains(en) { panic(f"not on a page: {en}"); }
     }
     let (k, kp) = split("/ko");
     let (h, hp) = split("/zh-hant/p/abc");

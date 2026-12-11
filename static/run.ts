@@ -7,15 +7,21 @@
 // worker's event loop: a sleep waits on a timer instead of spinning,
 // and `std::js::call` reaches FUNCTIONS. Without it `run()` is the old
 // one-call `main()`, and `std::js` is `Unsupported`.
-import { load } from "/nabi.mjs";
+//
+// The module runs under the nabi.mjs of the toolchain that built it
+// (`/toolchains/<id>/nabi.mjs`), which the page names.
+import type * as Runtime from "/nabi.mjs";
 
-// What the page sends: the module, and how much output it still shows.
+// What the page sends: the module, how much output it still shows, and
+// the runner to load it with.
 interface RunRequest {
   wasm: ArrayBuffer;
   lines: number;
   chars: number;
   // What the program reads as its standard input.
   stdin: string;
+  // This site's address of the toolchain's nabi.mjs.
+  mjs?: string;
 }
 // What goes back: a slice of output, a rich value (`display(x)`: MIME
 // type to content), the exit code, or the failure.
@@ -91,7 +97,7 @@ const FUNCTIONS: Record<string, (arg: string) => string> = {
 // cannot call this site's API (or anything else) as its visitor.
 globalThis.fetch = () => Promise.reject(new Error("no network in the playground"));
 
-self.onmessage = async ({ data: { wasm, lines, chars, stdin } }) => {
+self.onmessage = async ({ data: { wasm, lines, chars, stdin, mjs } }) => {
   const dec = [new TextDecoder(), new TextDecoder()] as const;
   const send = (fd: number, bytes: Uint8Array): void => {
     if (lines < 0 || chars < 0) return;
@@ -107,6 +113,9 @@ self.onmessage = async ({ data: { wasm, lines, chars, stdin } }) => {
   });
   const write = (fd: number, bytes: Uint8Array): void => { if (fd === 2) send(2, bytes); else out.push(bytes); };
   try {
+    // only this site's own runners
+    const from = mjs && /^\/(toolchains\/[\w.-]+\/)?nabi\.mjs(\?v=\w+)?$/.test(mjs) ? mjs : "/nabi.mjs";
+    const { load } = (await import(from)) as typeof Runtime;
     const app = await load(wasm, { args: ["main"], env: { NABI_JUPYTER: "1" }, write, stdin: new TextEncoder().encode(stdin), functions: FUNCTIONS });
     // A nabi.mjs older than 0.1.14 has no run().
     const code = app.run ? await app.run() : app.main();
