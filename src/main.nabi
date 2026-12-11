@@ -804,6 +804,43 @@ fn touch(path: str, data: List<u8>) {
 
 /// Room for one more file in `dir`: with `max` or more there, the least
 /// recently used quarter goes.
+/// Whether `name` is one of this server's job directories: `<pid>-<n>`
+/// for a build, format or one language request, `lsp-<pid>-<n>` for a
+/// session; the pid, when it is one.
+fn job_pid(name: str) -> str | none {
+    let rest = if name.starts_with("lsp-") { name[4:] } else { name };
+    let parts: List<str> = rest.split("-").to_list();
+    if parts.len() != 2 { return none; }
+    for p in parts {
+        if p.is_empty() || p.len() > 20 { return none; }
+        for c in p.chars() {
+            if !c.is_ascii_digit() { return none; }
+        }
+    }
+    parts[0]
+}
+
+/// Removes job directories a server before this one left behind (it
+/// was killed while a build ran, or with sessions open): only names
+/// job_pid knows, and none of this process's own. The count removed.
+fn clear_jobs(jobs: str) -> i64 {
+    let me = f"{std::process::id()}";
+    let n = 0i64;
+    for e in (try fs::read_dir(jobs) catch _ { return 0i64; }).results() {
+        let ent = try e.get() catch _ { continue; };
+        let name = ent.file_name();
+        if let pid: str = job_pid(name) {
+            // on Linux a live pid's directories may be another server's
+            // (one PLAY_WORK for two); elsewhere there is no telling
+            if pid != me && !fs::exists("/proc/" + pid) {
+                try fs::remove_dir_all(jobs + "/" + name) catch _ { continue; };
+                n += 1i64;
+            }
+        }
+    }
+    n
+}
+
 fn make_room(dir: str, max: usize) {
     let all: List<(i64, str)> = List::new();
     for e in (try fs::read_dir(dir) catch _ { return; }).results() {
@@ -1112,6 +1149,11 @@ fn language(cfg: Cfg, body: str, client: str) -> Resp {
     let f = files::split(a.code);
     if let why: str = f { return text(400, f"{why}."); }
     let list = if let l: List<(str, str)> = f { l } else { return text(400, "Bad request."); };
+    // nabils reads at compile time too: what a build refuses never
+    // reaches it, in a request or in a session's didOpen and didChange
+    for (n, t) in list {
+        if let why: str = refused(t) { return text(400, if list.len() > 1 { f"{n}: {why}" } else { why }); }
+    }
     let named = false;
     for (n, _) in list { named = named || n == a.file; }
     if !named { return text(400, f"No file `{a.file}` in the code; name one of its files in `file`."); }
@@ -1273,14 +1315,19 @@ fn fresh_session(cfg: Cfg, a: lsp::Ask, client: str) -> Session | Resp | none {
 fn start_session(cfg: Cfg, a: lsp::Ask, client: str) -> Session | Resp {
     let dir = f"{cfg.work}/jobs/lsp-{std::process::id()}-{SEQ.fetch_add(1i64)}";
     try fs::create_dir_all(dir) catch e { return text(500, f"work directory: {e}"); };
-    let out = try fs::create(dir + "/tool.out") catch e { return text(500, f"work directory: {e}"); };
+    let out = try fs::create(dir + "/tool.out") catch e {
+        try fs::remove_dir_all(dir) catch _ {};
+        return text(500, f"work directory: {e}");
+    };
     let log = try fs::create(dir + "/tool.log") catch e {
         try out.close() catch _ {};
+        try fs::remove_dir_all(dir) catch _ {};
         return text(500, f"work directory: {e}");
     };
     let reader = try fs::open(dir + "/tool.out") catch e {
         try out.close() catch _ {};
         try log.close() catch _ {};
+        try fs::remove_dir_all(dir) catch _ {};
         return text(500, f"work directory: {e}");
     };
     let argv: List<str> = List::new();
@@ -1298,6 +1345,7 @@ fn start_session(cfg: Cfg, a: lsp::Ask, client: str) -> Session | Resp {
         try child.kill() catch _ {};
         try child.wait() catch _ {};
         try reader.close() catch _ {};
+        try fs::remove_dir_all(dir) catch _ {};
         return text(500, "nabils has no stdin");
     };
     let t = now_secs();
@@ -1969,6 +2017,8 @@ fn main() throws {
     // nabils names files by their real path; a session's answers are cut
     // down to bare names only if the job directory is named the same way.
     try fs::create_dir_all(cfg.work + "/jobs");
+    let stale = clear_jobs(cfg.work + "/jobs");
+    if stale > 0i64 { eprintln(f"note: removed {stale} job directories left from before"); }
     cfg = Cfg { work: (try std::path::Path::new(cfg.work).canonicalize()).as_str(), ..cfg };
     let list_path = setting("PLAY_TOOLCHAINS", "");
     if !list_path.is_empty() {
@@ -2332,6 +2382,10 @@ fn language_requests() {
     let bad = language(cfg, "fn main() {}", "c");
     let nofile = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"file\":\"util.nabi\"}", "c");
     let notc = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"toolchain\":\"9.9\"}", "c");
+    let inc = language(cfg, "{\"code\":\"fn main() { let s = include_bytes!(\\\"/etc/passwd\\\"); }\",\"request\":\"hover\",\"line\":0,\"character\":0}", "c");
+    let path = language(cfg, "{\"code\":\"mod util;\\nfn main() {}\\n-- util.nabi --\\n#[path = \\\"/etc/hostname\\\"]\\nmod x;\\n\",\"request\":\"hover\",\"line\":0,\"character\":0}", "c");
+    let twice = language(cfg, "{\"code\":\"fn main() {}\\n-- u.nabi --\\n-- u.nabi --\\n\",\"request\":\"hover\",\"line\":0,\"character\":0}", "c");
+    let ran_after = try fs::read_to_str(work + "/ran") catch _ { "" };
     cfg.nabils = work + "/mute.sh";
     let mute = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0}", "c");
     try fs::remove_dir_all(work) catch _ {};
@@ -2343,6 +2397,11 @@ fn language_requests() {
     expect(nofile.status == 400 && body_of(nofile).contains("No file `util.nabi`"), body_of(nofile));
     expect(notc.status == 400 && body_of(notc).contains("No toolchain `9.9`") && body_of(notc).contains("write one of lsp-test"), body_of(notc));
     expect(mute.status == 502 && body_of(mute).contains("works without it"), body_of(mute));
+    // what a build refuses never reaches nabils
+    expect(inc.status == 400 && body_of(inc).starts_with("error: the playground does not compile include_bytes!"), body_of(inc));
+    expect(path.status == 400 && body_of(path).starts_with("util.nabi: error: the playground does not compile #[path"), body_of(path));
+    expect(twice.status == 400 && body_of(twice).contains("u.nabi"), body_of(twice));
+    expect(ran_after == "ran\n", f"nabils ran for a refused program: `{ran_after}`");
 }
 
 /// A page's session keeps one nabils: it is started once, told only of
@@ -2360,6 +2419,14 @@ fn language_sessions() {
     let a = language(cfg, ask("fn main() {}\n", 0i64), "c");
     let b = language(cfg, ask("fn main() {}\n", 1i64), "c");
     let c = language(cfg, ask("fn main() { x }\n-- u.nabi --\n", 1i64), "c");
+    // a change that a build refuses is not sent to the session
+    let bad = language(cfg, ask("fn main() { x }\n-- u.nabi --\nconst S: str = include_str!(\"/etc/passwd\");\n", 1i64), "c");
+    let after = language(cfg, ask("fn main() { x }\n-- u.nabi --\n", 0i64), "c");
+    let sent = StrBuf::new();
+    for e in (try fs::read_dir(work + "/jobs") catch e { panic(f"{e}"); }).results() {
+        let ent = try e.get() catch _ { continue; };
+        sent.push_str(try fs::read_to_str(work + "/jobs/" + ent.file_name() + "/msgs") catch _ { "" });
+    }
     let other = language(cfg, ask("fn main() {}\n", 2i64), "d");
     let third = language(cfg, ask("fn main() {}\n", 3i64), "e");
     let started = try fs::read_to_str(work + "/started") catch _ { "" };
@@ -2375,9 +2442,35 @@ fn language_sessions() {
     expect(b.status == 200 && body_of(b) == "{\"result\":5}", body_of(b));
     // a change, an open and the request: 8
     expect(c.status == 200 && body_of(c) == "{\"result\":8}", body_of(c));
+    expect(bad.status == 400 && body_of(bad).starts_with("u.nabi: error: the playground does not compile include_str!"), body_of(bad));
+    // the session goes on as before: only the request, 9
+    expect(after.status == 200 && body_of(after) == "{\"result\":9}" && !sent.to_str().contains("include_str"), f"{body_of(after)} {sent.to_str()}");
     expect(other.status == 200 && third.status == 200 && started == "start\nstart\nstart\n", f"one nabils a page: `{started}`");
     expect(n == 2, f"at most PLAY_LSP_SESSIONS: {n}");
     expect(left == 0 && jobs == 0, f"idle ones stopped, their directories gone: {left} {jobs}");
+}
+
+/// At start, job directories a killed server left are removed; other
+/// names, and a live process's, stay.
+#[test]
+fn stale_jobs() {
+    expect(job_pid("123-4") == "123" && job_pid("lsp-123-45") == "123", "names");
+    for n in ["shares", "123", "lsp-1", "1-2-3", "a-1", "lsp--1", "123-", ".t"] { expect(job_pid(n) is none, n); }
+    let jobs = canonical(f"{env::temp_dir()}/nabi-playground-stale-{std::process::id()}") + "/jobs";
+    let dead = "999999999";
+    let me = f"{std::process::id()}";
+    for d in [f"{dead}-1", f"lsp-{dead}-2", f"{me}-3", "keep"] {
+        try fs::create_dir_all(jobs + "/" + d + "/sub") catch e { panic(f"{e}"); };
+    }
+    let n = clear_jobs(jobs);
+    let left: List<str> = List::new();
+    for e in (try fs::read_dir(jobs) catch e { panic(f"{e}"); }).results() {
+        let ent = try e.get() catch _ { continue; };
+        left.push(ent.file_name());
+    }
+    left.sort();
+    try fs::remove_dir_all(jobs) catch _ {};
+    expect(n == 2i64 && left.join(",") == f"{me}-3,keep", f"{n} {left.join(",")}");
 }
 
 /// The path of directory `d`, links resolved (nabils names files so).
