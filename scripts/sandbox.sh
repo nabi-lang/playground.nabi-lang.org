@@ -1,5 +1,5 @@
 #!/bin/sh
-# One nabic build (or nabi fmt, or one nabils request) of untrusted
+# One nabic build (or nabi fmt, or one nabils session) of untrusted
 # source, on Linux: PLAY_WRAP=scripts/sandbox.sh.
 #
 #   sandbox.sh <toolchain>/bin/nabic|nabi|nabils <args..>  (run in the job directory)

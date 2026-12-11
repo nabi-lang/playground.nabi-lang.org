@@ -1,7 +1,9 @@
 // The playground's editor: CodeMirror 6 with Nabi's highlighting,
 // folding and indentation (syntax.ts), nabic's diagnostics (lint.tsx)
-// and nabils' completion, hover and definitions (lsp.ts). play.tsx
-// drives it through the Editor below.
+// and nabils' completion, hover and definitions (lsp.ts). A program may
+// have several files (core/files.ts): each keeps its own state (text,
+// undo history, caret, diagnostics) and one view shows the open one.
+// play.tsx and embed.tsx drive it through the Editor below.
 import "./style.ts";
 import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
 import type { Extension } from "@codemirror/state";
@@ -14,12 +16,15 @@ import { bracketMatching, codeFolding, foldGutter, foldKeymap, indentOnInput } f
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import type { Highlighter } from "../highlight.ts";
-import { diagnostics, show, at } from "./lint.tsx";
+import { diagnostics, show as showDiags, at } from "./lint.tsx";
 import type { Diag } from "./lint.tsx";
 import { folding, highlighting, indentation, repaint } from "./syntax.ts";
 import { language } from "./lsp.ts";
 import { T } from "../ui/text.ts";
 import type { Transport } from "./transport.ts";
+import type { Position } from "./transport.ts";
+import { MAIN, join, split } from "../core/files.ts";
+import type { Files } from "../core/files.ts";
 
 export type { Diag };
 
@@ -35,17 +40,28 @@ export interface Options {
   moved: (line: number, col: number) => void;
   /** nabils; none, and the editor has no completion, hover or definitions. */
   transport?: Transport;
+  /** After a file is opened, added or removed, or a program loaded. */
+  files?: () => void;
 }
 
 export interface Editor {
   readonly view: EditorView;
+  /** The program: every file in one text (core/files.ts). */
   text(): string;
-  /** A new text with no undo history: another example, a link's code. */
+  /** A new program with no undo history: another example, a link's code. */
   load(text: string): void;
-  /** The whole text replaced as one edit, so Undo brings the old back. */
+  /** The program replaced, each changed file as one edit, so Undo brings the old back. */
   replace(text: string): void;
-  /** The caret at nabic's line:col (characters, from 1), in view. */
-  goTo(line: number, col: number): void;
+  /** The caret at nabic's line:col (characters, from 1) in `file`, in view. */
+  goTo(line: number, col: number, file?: string): void;
+  /** The files' names, main.nabi first, and the one shown. */
+  names(): string[];
+  current(): string;
+  open(name: string): void;
+  /** A new empty file, opened. */
+  add(name: string): void;
+  /** A file other than main.nabi, gone. */
+  remove(name: string): void;
   /** The caret's 1-based line and character column. */
   caret(): { line: number; col: number };
   setDiagnostics(diags: Diag[]): void;
@@ -91,7 +107,6 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
     folding,
     highlighting(() => highlighter, () => { highlighter = null; }),
     diagnostics,
-    o.transport ? language(o.transport) : [],
     Prec.highest(keymap.of([{ key: "Mod-Enter", run: () => { o.run(); return true; } }])),
     keymap.of([
       ...closeBracketsKeymap,
@@ -120,34 +135,115 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
       }
     }),
   ];
+  // Every file's state but the shown one's, which is the view's.
+  const states = new Map<string, EditorState>();
+  let order: string[] = [MAIN];
+  let shown = MAIN;
+  const ctx = {
+    program: (): string => api.text(),
+    file: (): string => shown,
+    jump(file: string, from: Position, to: Position): boolean {
+      if (!order.includes(file)) return false;
+      show(file);
+      const st = view.state;
+      const a = offsetOf(st, from), b = offsetOf(st, to);
+      const line = st.doc.lineAt(a);
+      view.dispatch({
+        selection: EditorSelection.single(a, b),
+        effects: [EditorView.scrollIntoView(a, { y: "center" }), EditorView.announce.of(T.definedAt(line.number, line.text.trim()))],
+        userEvent: "select.definition",
+      });
+      view.focus();
+      return true;
+    },
+  };
+  if (o.transport) extensions.push(language(o.transport, ctx));
   const state = (doc: string): EditorState => EditorState.create({ doc, extensions: [extensions, readOnly.of(EditorState.readOnly.of(locked))] });
   const view = new EditorView({ state: state(""), parent });
+  const stateOf = (n: string): EditorState => (n === shown ? view.state : states.get(n)!);
+  const moved = (): void => {
+    const c = caretOf(view.state);
+    o.moved(c.line, c.col);
+  };
+  // Shows file `n`: its own state, with the lock and highlighter as now.
+  function show(n: string): void {
+    if (n === shown || !order.includes(n)) return;
+    states.set(shown, view.state);
+    shown = n;
+    view.setState(states.get(n)!);
+    states.delete(n);
+    view.dispatch({ effects: [readOnly.reconfigure(EditorState.readOnly.of(locked)), repaint.of(null)] });
+    moved();
+    o.files?.();
+  }
 
-  return {
+  const api: Editor = {
     view,
-    text: () => view.state.doc.toString(),
+    text: () => join(order.map((n): [string, string] => [n, stateOf(n).doc.toString()])),
     load(text) {
-      view.setState(state(text));
+      const files: Files = split(text);
+      states.clear();
+      order = files.map(([n]) => n);
+      shown = MAIN;
+      for (const [n, t] of files.slice(1)) states.set(n, state(t));
+      view.setState(state(files[0]![1]));
       view.scrollDOM.scrollTop = view.scrollDOM.scrollLeft = 0;
-      const c = caretOf(view.state);
-      o.moved(c.line, c.col);
+      moved();
+      o.files?.();
     },
     replace(text) {
-      const { line, col } = caretOf(view.state);
-      const top = view.scrollDOM.scrollTop;
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, userEvent: "input.replace" });
-      const doc = view.state.doc;
-      view.dispatch({ selection: EditorSelection.cursor(at(doc, Math.min(line, doc.lines), col)) });
-      view.scrollDOM.scrollTop = top;
+      const files = split(text);
+      // only when the same files come back (a format), else a new program
+      if (files.map(([n]) => n).join("\n") !== order.join("\n")) { api.load(text); return; }
+      for (const [n, t] of files) {
+        if (stateOf(n).doc.toString() === t) continue;
+        if (n !== shown) {
+          const st = states.get(n)!;
+          states.set(n, st.update({ changes: { from: 0, to: st.doc.length, insert: t }, userEvent: "input.replace" }).state);
+          continue;
+        }
+        const { line, col } = caretOf(view.state);
+        const top = view.scrollDOM.scrollTop;
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: t }, userEvent: "input.replace" });
+        const doc = view.state.doc;
+        view.dispatch({ selection: EditorSelection.cursor(at(doc, Math.min(line, doc.lines), col)) });
+        view.scrollDOM.scrollTop = top;
+      }
     },
-    goTo(line, col) {
+    goTo(line, col, file) {
+      if (file) show(file);
       const pos = at(view.state.doc, line, col);
       view.dispatch({ selection: EditorSelection.cursor(pos), effects: EditorView.scrollIntoView(pos, { y: "center" }) });
       view.focus();
     },
+    names: () => [...order],
+    current: () => shown,
+    open: (n) => show(n),
+    add(n) {
+      if (order.includes(n)) { show(n); return; }
+      order.push(n);
+      states.set(n, state(""));
+      show(n);
+      o.changed();
+    },
+    remove(n) {
+      if (n === MAIN || !order.includes(n)) return;
+      if (n === shown) show(MAIN);
+      order = order.filter((x) => x !== n);
+      states.delete(n);
+      o.files?.();
+      o.changed();
+    },
     caret: () => caretOf(view.state),
     setDiagnostics(diags) {
-      view.dispatch(show(view.state, diags));
+      for (const n of order) {
+        const mine = diags.filter((d) => (d.file ?? MAIN) === n);
+        if (n === shown) view.dispatch(showDiags(view.state, mine));
+        else {
+          const st = states.get(n)!;
+          states.set(n, st.update(showDiags(st, mine)).state);
+        }
+      }
     },
     setHighlighter(h) {
       highlighter = h;
@@ -159,6 +255,14 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
     },
     focus: () => view.focus(),
   };
+  return api;
+}
+
+// The offset of LSP position `p` in `state`, clipped to its document.
+function offsetOf(state: EditorState, p: Position): number {
+  const n = Math.min(Math.max(p.line + 1, 1), state.doc.lines);
+  const line = state.doc.line(n);
+  return Math.min(line.from + Math.max(p.character, 0), line.to);
 }
 
 // The caret's line and its column in characters, as nabic counts them.

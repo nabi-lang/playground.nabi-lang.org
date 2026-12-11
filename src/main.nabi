@@ -1,32 +1,49 @@
 // playground.nabi-lang.org: the page and its compile service.
 //
-//   POST /api/compile?opt=0|2   body: one Nabi source file (UTF-8, at most
-//                               64 KiB). 200: the program as a
+// A program is one or more files in one text (files.nabi): main.nabi's
+// code, then each module's after a `-- util.nabi --` line; at most
+// MAX_FILES files and 64 KiB in all. Each request may name a toolchain
+// (`?toolchain=0.1`, by its series; GET /api/toolchains lists them),
+// else the newest runs.
+//
+//   POST /api/compile?opt=0|2   body: the program (UTF-8). 200: it as a
 //                               wasm32-unknown-unknown module, or nabic's
 //                               diagnostics as text with an
 //                               `X-Nabi-Diagnostics: 1` header; 400 / 413 /
 //                               429 / 503 / 504 for the request itself.
-//   POST /api/fmt               body: the same. 200: the source as
+//   POST /api/emit?kind=<k>&opt=0|2
+//                               body: the same. 200: what nabic --emit=<k>
+//                               writes (EMITS: source, expansions, hir,
+//                               mir, asm, listing) as text, or the
+//                               diagnostics (header as above)
+//   POST /api/fmt               body: the same. 200: the program as
 //                               `nabi fmt` lays it out, or its
 //                               diagnostics (header as above).
 //   POST /api/share             body: the same. 200: the id of a short
-//                               link that holds the source, stored
+//                               link that holds the program, stored
 //                               under PLAY_SHARES (never compiled or
 //                               run here); 400 / 409 / 413 / 429 / 503.
-//   GET  /api/share/<id>        the stored source, or 404 (410 when
+//   GET  /api/share/<id>        the stored program, or 404 (410 when
 //                               PLAY_TAKEDOWN names it)
-//   GET  /p/<id>                the page with that source in the editor
+//   GET  /p/<id>                the page with that program in the editor
+//   GET  /embed, /embed/p/<id>  the page for an iframe: the editor, Run
+//                               and the output (static/embed.html)
 //   GET  /api/wasm/<sha256>     a module already in the cache, by the key
 //                               a compile answered in X-Nabi-Module;
 //                               immutable, so a CDN may keep it. 404
 //                               when it is not (POST the source then)
 //   POST /api/lsp               body: JSON {code, request, line,
-//                               character}, request one of completion,
-//                               hover, definition (lsp.nabi). 200:
-//                               {"result": ..} as nabils answers, run in
-//                               the sandbox like a build; 400 / 413 / 429
-//                               / 503 / 504 for the request itself
-//   GET  /ko, /zh-hans, /zh-hant and their /p/<id>
+//                               character, file?, session?, toolchain?},
+//                               request one of completion, hover,
+//                               definition (lsp.nabi). 200: {"result": ..}
+//                               as nabils answers, run in the sandbox like
+//                               a build: a page's session keeps one nabils
+//                               for LSP_IDLE seconds; 400 / 413 / 429 /
+//                               503 / 504 for the request itself
+//   GET  /api/toolchains        the toolchains, as JSON
+//   GET  /toolchains/<id>/nabi.mjs
+//                               that toolchain's wasm32 runner
+//   GET  /ko, /zh-hans, /zh-hant and their /p/<id> and /embed
 //                               the same pages in Korean and in
 //                               Chinese (lang.nabi)
 //   GET  /api/health            200 `ok` and what is there, one
@@ -59,6 +76,9 @@
 //   PLAY_SITE     ../nabi-lang.org/static
 //   PLAY_MJS      the toolchain's nabi.mjs; by default, for a PLAY_NABIC
 //                 path, <its dir>/../lib/nabi/targets/wasm32-unknown-unknown/
+//   PLAY_TOOLCHAINS  (none) a .nabion file listing the toolchains, each
+//                 `{ "nabic": .., "deps": .., "image": .. }` (TC_KEYS);
+//                 set, it takes the place of PLAY_NABIC and the rest
 //   PLAY_WRAP     ""                PLAY_WORK    <temp>/nabi-playground
 //   PLAY_JOBS     the CPU count     PLAY_TIMEOUT 20
 //   PLAY_QUEUE    10 (seconds a compile waits for a turn)
@@ -70,11 +90,13 @@
 //   PLAY_TAKEDOWN    <PLAY_SHARES>/takedown: share ids taken down, one a
 //                 line; re-read when it changes
 //   PLAY_LSP_RATE    60 (language requests per minute and client)
+//   PLAY_LSP_SESSIONS  PLAY_JOBS (nabils kept running for pages at once)
 //   PLAY_CLIENT_HEADER  (none)  the header a trusted proxy sets with the
 //                 real client IP, e.g. cf-connecting-ip behind Cloudflare
 //                 or x-forwarded-for behind Caddy. Unset (the default),
 //                 the TCP peer is the client, so a client cannot forge it.
 
+mod files;
 mod lang;
 mod lsp;
 
@@ -85,7 +107,7 @@ use std::nabion;
 use std::net;
 use std::net::TcpStream;
 use std::process;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildHandle, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::SystemTime;
 use web::chrome;
@@ -174,6 +196,13 @@ struct Cfg {
     /// The search consoles' verification tags (verify.nabion), every
     /// page's.
     verify: str = "";
+    /// The toolchain's id: its release's series (`0.2` for 0.2.1).
+    toolchain: str = "";
+    /// The sandbox's image for this toolchain (docker-sandbox.sh's
+    /// PLAY_IMAGE); "": the environment's.
+    image: str = "";
+    /// nabils kept running for pages at once (sessions).
+    lsp_sessions: i64 = 4i64;
 }
 
 /// verify.nabion, built in: the search consoles' codes, a `<meta name>`
@@ -236,9 +265,115 @@ fn load_cfg() throws -> Cfg {
     let share_rate = try setting("PLAY_SHARE_RATE", "10").parse::<i64>();
     let share_max = try setting("PLAY_SHARE_MAX", "100000").parse::<i64>();
     let lsp_rate = try setting("PLAY_LSP_RATE", "60").parse::<i64>();
+    let lsp_sessions = try setting("PLAY_LSP_SESSIONS", f"{jobs}").parse::<i64>();
     let deps = setting("PLAY_DEPS", "");
     let packages = setting("PLAY_PACKAGES", packages_of(deps));
-    Cfg { addr: setting("PLAY_ADDR", "127.0.0.1:8405"), nabic: nabic, nabi: setting("PLAY_NABI", find_nabi(nabic)), nabils: setting("PLAY_NABILS", find_nabils(nabic)), site: setting("PLAY_SITE", "../nabi-lang.org/static"), mjs: mjs, wrap: try env::var("PLAY_WRAP") catch _ { "" }, work: work, jobs: jobs, timeout: timeout, rate: rate, client_header: setting("PLAY_CLIENT_HEADER", "").to_lowercase(), shares: setting("PLAY_SHARES", work + "/shares"), takedown: setting("PLAY_TAKEDOWN", setting("PLAY_SHARES", work + "/shares") + "/takedown"), lsp_rate: lsp_rate, share_rate: share_rate, share_max: share_max, queue: queue, deps: deps, packages: packages, examples_off: examples_off(deps, packages), og: og_version(["static", setting("PLAY_SITE", "../nabi-lang.org/static")]), release: nabic_release(nabic), ts: ts_versions(), verify: try verify_tags(VERIFY) }
+    Cfg { addr: setting("PLAY_ADDR", "127.0.0.1:8405"), nabic: nabic, nabi: setting("PLAY_NABI", find_nabi(nabic)), nabils: setting("PLAY_NABILS", find_nabils(nabic)), site: setting("PLAY_SITE", "../nabi-lang.org/static"), mjs: mjs, wrap: try env::var("PLAY_WRAP") catch _ { "" }, work: work, jobs: jobs, timeout: timeout, rate: rate, client_header: setting("PLAY_CLIENT_HEADER", "").to_lowercase(), shares: setting("PLAY_SHARES", work + "/shares"), takedown: setting("PLAY_TAKEDOWN", setting("PLAY_SHARES", work + "/shares") + "/takedown"), lsp_rate: lsp_rate, share_rate: share_rate, share_max: share_max, queue: queue, deps: deps, packages: packages, examples_off: examples_off(deps, packages), og: og_version(["static", setting("PLAY_SITE", "../nabi-lang.org/static")]), release: nabic_release(nabic), toolchain: series(nabic_release(nabic)), ts: ts_versions(), verify: try verify_tags(VERIFY), lsp_sessions: if lsp_sessions < 1i64 { 1i64 } else { lsp_sessions } }
+}
+
+/// The toolchains a request may name, newest first, each as the whole
+/// Cfg it runs with; empty when only the default one is there.
+static TOOLCHAINS: Mutex<List<Cfg>> = Mutex::new(List::new());
+
+/// The keys a PLAY_TOOLCHAINS entry may have; only `nabic` is needed.
+const TC_KEYS: [str; 7] = ["nabic", "nabi", "nabils", "mjs", "deps", "packages", "image"];
+
+/// `0.2` from `0.2.1` (and `0.2.0-rc.1`): the series a page names a
+/// toolchain by, so a link keeps working across its patch releases.
+fn series(release: str) -> str {
+    let parts = release.split(".").to_list();
+    if parts.len() < 2 { return release; }
+    f"{parts[0]}.{parts[1]}"
+}
+
+/// A release's order: newer is larger; `dev` and the like are oldest.
+fn release_order(release: str) -> i64 {
+    let n = 0i64;
+    let k = 0;
+    for p in (release.split("-").next() ?? "").split(".") {
+        let v = try p.parse::<i64>() catch _ { return -1i64; };
+        n = n * 100000i64 + v;
+        k += 1;
+        if k == 3 { break; }
+    }
+    if k < 3 { -1i64 } else { n }
+}
+
+/// `base` for each toolchain of PLAY_TOOLCHAINS' file (`text`), newest
+/// first; an unknown key, an entry without nabic, or two of one series
+/// are errors that stop the server.
+fn toolchains_of(base: Cfg, text: str) throws -> List<Cfg> {
+    let entries: List<Dict<str, str>> = try nabion::from_str(text) catch e { throw ValueError::new(f"PLAY_TOOLCHAINS: {e}; write a list of {{ \"nabic\": \"<toolchain>/bin/nabic\", .. }}"); };
+    let out: List<Cfg> = List::new();
+    for d in entries {
+        for (k, _) in d.iter() {
+            if !TC_KEYS.contains(k) { throw ValueError::new(f"PLAY_TOOLCHAINS: no setting `{k}`; write one of {TC_KEYS.join(", ")}"); }
+        }
+        let nabic = d.get("nabic") ?? { throw ValueError::new("PLAY_TOOLCHAINS: an entry has no `nabic`; write \"nabic\": \"<toolchain>/bin/nabic\""); };
+        let deps = d.get("deps") ?? "";
+        let packages = d.get("packages") ?? packages_of(deps);
+        let release = nabic_release(nabic);
+        let c = Cfg { nabic: nabic, nabi: d.get("nabi") ?? find_nabi(nabic), nabils: d.get("nabils") ?? find_nabils(nabic), mjs: d.get("mjs") ?? find_mjs(nabic), deps: deps, packages: packages, image: d.get("image") ?? "", release: release, toolchain: series(release), examples_off: examples_off(deps, packages), ..base };
+        for o in out {
+            if o.toolchain == c.toolchain { throw ValueError::new(f"PLAY_TOOLCHAINS: {o.release} and {c.release} are both {c.toolchain}; keep the newer"); }
+        }
+        out.push(c);
+    }
+    if out.is_empty() { throw ValueError::new("PLAY_TOOLCHAINS: no toolchains in it; list at least one"); }
+    out.sort_by_key(|c: Cfg| -release_order(c.release));
+    out
+}
+
+/// The id a page names `c` by: its series.
+fn id_of(c: Cfg) -> str { if c.toolchain.is_empty() { series(c.release) } else { c.toolchain } }
+
+/// The toolchains a page may pick, newest (the default) first.
+fn toolchain_list(cfg: Cfg) -> List<Cfg> {
+    let all: List<Cfg> = List::new();
+    using g = TOOLCHAINS.lock() {
+        for c in g.get() { all.push(c); }
+    }
+    if all.is_empty() { [cfg] } else { all }
+}
+
+/// `cfg` for the toolchain `id` names (a series, or "" for the default
+/// one), or none.
+fn pick(cfg: Cfg, id: str) -> Cfg | none {
+    if id.is_empty() || id == id_of(cfg) { return cfg; }
+    for c in toolchain_list(cfg) {
+        if id_of(c) == id { return c; }
+    }
+    none
+}
+
+/// The answer to a toolchain that is not here: what to write instead.
+fn no_toolchain(cfg: Cfg, id: str) -> Resp {
+    let ids: List<str> = List::new();
+    for c in toolchain_list(cfg) { ids.push(id_of(c)); }
+    text(400, f"No toolchain `{id}` here; write one of {ids.join(", ")} (GET /api/toolchains lists them).")
+}
+
+/// The value of `key` in query string `q`, or "".
+fn param(q: str, key: str) -> str {
+    for kv in q.split("&") {
+        let (k, v) = kv.split_once("=") ?? (kv, "");
+        if k == key { return v; }
+    }
+    ""
+}
+
+/// GET /api/toolchains: `{"default": id, "toolchains": [{"id", "release",
+/// "packages": [..]}, ..]}`, newest first.
+fn toolchains_json(cfg: Cfg) -> Resp {
+    let items: List<str> = List::new();
+    for c in toolchain_list(cfg) {
+        let pk: List<str> = List::new();
+        if !c.deps.is_empty() {
+            for n in package_names(c.packages) { pk.push(lsp::quote(n)); }
+        }
+        items.push(f"{{\"id\":{lsp::quote(id_of(c))},\"release\":{lsp::quote(c.release)},\"packages\":[{pk.join(",")}]}}");
+    }
+    Resp { status: 200, headers: ["Content-Type: application/json", "Cache-Control: no-cache"], body: bytes_of(f"{{\"default\":{lsp::quote(id_of(cfg))},\"toolchains\":[{items.join(",")}]}}") }
 }
 
 /// The packages warm.sh built into `deps` (its `packages` file, when
@@ -463,7 +598,20 @@ fn refused(src: str) -> str | none {
 }
 
 fn refusal(what: str) -> str {
-    f"error: the playground does not compile {what}: a program here is one file and reads nothing at compile time\n"
+    f"error: the playground does not compile {what}: a program here reads nothing at compile time but its own .nabi files; put the text in the code, or the module in a file of its own (`mod name;`)\n"
+}
+
+/// The files of program `src`, or the answer when they cannot be
+/// built: a bad name or layout (400, saying what to write), or code that
+/// reads files at compile time (refused).
+fn program(src: str) -> List<(str, str)> | Resp {
+    let f = files::split(src);
+    if let why: str = f { return text(400, f"{why}."); }
+    let list = if let l: List<(str, str)> = f { l } else { return text(400, "Bad program."); };
+    for (n, t) in list {
+        if let why: str = refused(t) { return diagnostics(if list.len() > 1 { f"{n}: {why}" } else { why }); }
+    }
+    list
 }
 
 fn is_ident(c: char) -> bool { c.is_alphanumeric() || c == '_' }
@@ -597,8 +745,10 @@ fn module_key(cfg: Cfg, src: str, opt: str) -> str {
 
 /// The cached module under `key`, renewed for the eviction's order, or
 /// none.
-fn cached_module(cfg: Cfg, key: str) -> List<u8> | none {
-    let path = cfg.work + "/cache/" + key + ".wasm";
+fn cached_module(cfg: Cfg, key: str) -> List<u8> | none { cached_at(cfg.work + "/cache/" + key + ".wasm") }
+
+/// The cache's file at `path`, renewed for the eviction's order, or none.
+fn cached_at(path: str) -> List<u8> | none {
     let md = try fs::symlink_metadata(path) catch _ { return none; };
     if !md.is_file() || md.len() == 0u64 || md.len() > MAX_WASM { return none; }
     let wasm = try fs::read(path) catch _ { return none; };
@@ -738,7 +888,7 @@ fn run_piped(cfg: Cfg, prog: str, dir: str, args: List<str>, secs: u64, what: st
     for w in words(cfg.wrap) { argv.push(w); }
     argv.push(prog);
     for a in args { argv.push(a); }
-    let cmd = sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), dir, secs)
+    let cmd = sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), cfg, dir, secs)
         .stdin(stdin).stdout(Stdio::File(out)).stderr(Stdio::File(log)).kill_on_drop(true);
     // The command owns its files and closes them once spawned.
     let child = try cmd.spawn() catch e { return text(500, f"cannot start {prog}: {e}"); };
@@ -761,19 +911,22 @@ fn run_piped(cfg: Cfg, prog: str, dir: str, args: List<str>, secs: u64, what: st
 /// tool, its home and caches are the job's own directory. The sandbox's
 /// own settings (PLAY_IMAGE, PLAY_MEM, PLAY_CPUS, PLAY_PIDS, DOCKER_HOST,
 /// and the user manager's XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS
-/// for sandbox.sh's systemd-run) and PLAY_DEPS (bwrap binds it) pass
-/// through to the wrap command, and
-/// PLAY_LIMIT tells it the time limit;
-/// scripts/sandbox.sh clears them before the tool runs.
-fn sandboxed(cmd: Command, dir: str, secs: u64) -> Command {
+/// for sandbox.sh's systemd-run) pass through to the wrap command, the
+/// toolchain's PLAY_DEPS (bwrap binds it) and PLAY_IMAGE go with them,
+/// and PLAY_LIMIT tells it the time limit; scripts/sandbox.sh clears
+/// them before the tool runs.
+fn sandboxed(cmd: Command, cfg: Cfg, dir: str, secs: u64) -> Command {
     let c = cmd.env_clear()
         .env("PATH", "/usr/bin:/bin").env("HOME", dir).env("TMPDIR", dir).env("NABI_HOME", dir + "/.nabi")
         .env("XDG_CACHE_HOME", dir + "/.cache").env("NO_COLOR", "1").env("NABI_INCREMENTAL", "0")
         .env("PLAY_LIMIT", f"{secs}");
-    for k in ["PLAY_IMAGE", "PLAY_MEM", "PLAY_CPUS", "PLAY_PIDS", "DOCKER_HOST", "PLAY_DEPS", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+    for k in ["PLAY_IMAGE", "PLAY_MEM", "PLAY_CPUS", "PLAY_PIDS", "DOCKER_HOST", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         let v = try env::var(k) catch _ { "" };
         if !v.is_empty() { c = c.env(k, v); }
     }
+    // the toolchain's own packages and image
+    if !cfg.deps.is_empty() { c = c.env("PLAY_DEPS", cfg.deps); }
+    if !cfg.image.is_empty() { c = c.env("PLAY_IMAGE", cfg.image); }
     c
 }
 
@@ -784,7 +937,7 @@ fn stop_sandbox(cfg: Cfg, dir: str, secs: u64) {
     let argv = words(cfg.wrap);
     if argv.is_empty() { return; }
     argv.push("--kill");
-    let child = try sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), dir, secs)
+    let child = try sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), cfg, dir, secs)
         .stdin(Stdio::Null).stdout(Stdio::Null).stderr(Stdio::Null).spawn() catch e {
             eprintln(f"stop sandbox: {e}");
             return;
@@ -804,8 +957,10 @@ fn stop_sandbox(cfg: Cfg, dir: str, secs: u64) {
 }
 
 fn build_in(cfg: Cfg, src: str, opt: str, key: str, dir: str) -> Resp {
-    try fs::write(dir + "/main.nabi", src) catch e { return text(500, f"work directory: {e}"); };
-    let args: List<str> = ["build", "--target=wasm32-unknown-unknown", "-O" + opt, "--target-dir", "t"];
+    let list = if let l: List<(str, str)> = files::split(src) { l } else { [("main.nabi", src)] };
+    try files::write(dir, list) catch e { return text(500, f"work directory: {e}"); };
+    // a dot name, which no program file can have
+    let args: List<str> = ["build", "--target=wasm32-unknown-unknown", "-O" + opt, "--target-dir", ".t"];
     args.extend(externs(cfg, src, opt));
     for a in ["main.nabi", "-o", "main.wasm"] { args.push(a); }
     let ran = run_tool(cfg, cfg.nabic, dir, args, cfg.timeout, "Compiling");
@@ -828,6 +983,54 @@ fn build_in(cfg: Cfg, src: str, opt: str, key: str, dir: str) -> Resp {
     Resp { status: 200, headers: ["Content-Type: application/wasm", "Cache-Control: no-store", "X-Nabi-Cache: miss", "X-Nabi-Module: " + key], body: wasm }
 }
 
+/// What /api/emit may ask nabic for: each a text it writes with --emit.
+const EMITS: [str; 6] = ["source", "expansions", "hir", "mir", "asm", "listing"];
+/// The most emitted text an answer holds (bytes); past it, cut.
+const MAX_EMIT: usize = 1048576;
+
+/// POST /api/emit: what nabic --emit=`kind` writes for the program, the
+/// stages between the source and the module, cached as modules are.
+fn emit(cfg: Cfg, src: str, opt: str, kind: str) -> Resp {
+    let key = module_key(cfg, src, f"{opt} --emit={kind}");
+    if let t: List<u8> = cached_at(cfg.work + "/cache/" + key + ".txt") { return emitted(t, kind, "hit"); }
+    if !take_slot(cfg) { return busy(); }
+    let dir = f"{cfg.work}/jobs/{std::process::id()}-{SEQ.fetch_add(1i64)}";
+    let r = emit_in(cfg, src, opt, kind, key, dir);
+    try fs::remove_dir_all(dir) catch _ {};
+    JOBS.fetch_sub(1i64);
+    r
+}
+
+fn emitted(body: List<u8>, kind: str, cache: str) -> Resp {
+    Resp { status: 200, headers: ["Content-Type: text/plain; charset=utf-8", "Cache-Control: no-store", "X-Nabi-Emit: " + kind, "X-Nabi-Cache: " + cache], body: body }
+}
+
+fn emit_in(cfg: Cfg, src: str, opt: str, kind: str, key: str, dir: str) -> Resp {
+    try fs::create_dir_all(dir) catch e { return text(500, f"work directory: {e}"); };
+    let list = if let l: List<(str, str)> = files::split(src) { l } else { [("main.nabi", src)] };
+    try files::write(dir, list) catch e { return text(500, f"work directory: {e}"); };
+    let args: List<str> = ["build", "--target=wasm32-unknown-unknown", "-O" + opt, "--target-dir", ".t", "--emit=" + kind];
+    args.extend(externs(cfg, src, opt));
+    for a in ["main.nabi", "-o", "main.out"] { args.push(a); }
+    let ran = run_tool(cfg, cfg.nabic, dir, args, cfg.timeout, "Compiling");
+    if let r: Resp = ran { return r; }
+    let ok = if let b: bool = ran { b } else { false };
+    if !ok || !fs::exists(dir + "/main.out") {
+        let diag = tidy(try fs::read_to_str(dir + "/tool.log") catch _ { "" }, dir);
+        return diagnostics(if diag.len() > MAX_DIAG { diag[:MAX_DIAG] + "\n... (truncated)\n" } else { diag });
+    }
+    // as with a module: never follow a planted symlink, never read much
+    let md = try fs::symlink_metadata(dir + "/main.out") catch e { return text(500, f"nabic output: {e}"); };
+    if !md.is_file() || md.len() > MAX_WASM { return diagnostics("nabic did not leave a usable file\n"); }
+    let out = (try fs::read_to_str(dir + "/main.out") catch _ { return diagnostics("nabic wrote something other than text\n"); }).replace(dir + "/", "");
+    if out.len() > MAX_EMIT { out = out[:out.floor_char_boundary(MAX_EMIT)] + f"\n... (cut at {MAX_EMIT / 1024} KiB)\n"; }
+    let body = bytes_of(out);
+    try fs::create_dir_all(cfg.work + "/cache") catch _ {};
+    make_room(cfg.work + "/cache", MAX_CACHED);
+    try fs::write(cfg.work + "/cache/" + key + ".txt", out) catch _ {};
+    emitted(body, kind, "miss")
+}
+
 /// GET /api/wasm/<key>: a module the cache already holds, kept by
 /// browsers and the CDN for good (a key names one module), so a page
 /// that knows the key loads it without a compile request.
@@ -846,9 +1049,9 @@ fn valid_key(key: str) -> bool {
     true
 }
 
-/// `nabi fmt` on the source, in a job directory of its own: the source
-/// laid out, or why not. `nabi fmt` only lexes the one file it is given,
-/// but it runs sandboxed like a build all the same.
+/// `nabi fmt` on the program's files, in a job directory of its own:
+/// the program laid out, or why not. `nabi fmt` only lexes the files it
+/// is given, but it runs sandboxed like a build all the same.
 fn format(cfg: Cfg, src: str) -> Resp {
     if !take_slot(cfg) { return busy(); }
     let dir = f"{cfg.work}/jobs/{std::process::id()}-{SEQ.fetch_add(1i64)}";
@@ -859,54 +1062,74 @@ fn format(cfg: Cfg, src: str) -> Resp {
 }
 
 fn format_in(cfg: Cfg, src: str, dir: str) -> Resp {
+    let list = if let l: List<(str, str)> = files::split(src) { l } else { [("main.nabi", src)] };
     try fs::create_dir_all(dir) catch e { return text(500, f"work directory: {e}"); };
-    try fs::write(dir + "/main.nabi", src) catch e { return text(500, f"work directory: {e}"); };
-    let ran = run_tool(cfg, cfg.nabi, dir, ["fmt", "main.nabi"], FMT_TIMEOUT, "Formatting");
+    try files::write(dir, list) catch e { return text(500, f"work directory: {e}"); };
+    let args: List<str> = ["fmt"];
+    for (n, _) in list { args.push(n); }
+    let ran = run_tool(cfg, cfg.nabi, dir, args, FMT_TIMEOUT, "Formatting");
     if let r: Resp = ran { return r; }
     let ok = if let b: bool = ran { b } else { false };
     if !ok {
-        // `nabi fmt` names the file `<fmt>`; here it is main.nabi.
+        // An older `nabi fmt` names the file `<fmt>`; here it is main.nabi.
         let err = (try fs::read_to_str(dir + "/tool.log") catch _ { "" }).replace("<fmt>:", "main.nabi:");
         let diag = tidy(err, dir);
         return diagnostics(if diag.len() > MAX_DIAG { diag[:MAX_DIAG] + "\n... (truncated)\n" } else { diag });
     }
     // Layout only re-indents, so the result is about the source's size;
     // never follow a planted symlink, never return much more.
-    let md = try fs::symlink_metadata(dir + "/main.nabi") catch e { return text(500, f"nabi fmt output: {e}"); };
-    if !md.is_file() || md.len() > (MAX_SOURCE * 4) as u64 { return diagnostics("nabi fmt did not leave a usable file\n"); }
-    let out = try fs::read_to_str(dir + "/main.nabi") catch e { return diagnostics(f"nabi fmt output: {e}\n"); };
-    text(200, out)
+    let out: List<(str, str)> = List::new();
+    for (n, _) in list {
+        let md = try fs::symlink_metadata(dir + "/" + n) catch e { return text(500, f"nabi fmt output: {e}"); };
+        if !md.is_file() || md.len() > (MAX_SOURCE * 4) as u64 { return diagnostics("nabi fmt did not leave a usable file\n"); }
+        out.push((n, try fs::read_to_str(dir + "/" + n) catch e { return diagnostics(f"nabi fmt output: {e}\n"); }));
+    }
+    text(200, files::join(out))
 }
 
 /// Language answers by key (lsp_key): a page asks the same thing often
 /// (a hover moved off and back, a completion retyped).
 static LSP_CACHE: Mutex<Dict<str, str>> = Mutex::new(Dict::new());
 
-/// The answer cache's key for `a`: toolchain, packages, request,
+/// The answer cache's key for `a`: toolchain, packages, request, file,
 /// position and source.
 fn lsp_key(cfg: Cfg, a: lsp::Ask) -> str {
-    hex(HashAlgorithm::Sha256.digest(f"{cfg.release}\n{cfg.deps}\n{cfg.packages}\n{a.request}\n{a.line}:{a.character}\n{a.code}".as_bytes()))
+    hex(HashAlgorithm::Sha256.digest(f"{cfg.release}\n{cfg.deps}\n{cfg.packages}\n{a.request}\n{a.file}\n{a.line}:{a.character}\n{a.code}".as_bytes()))
 }
 
-/// POST /api/lsp: one completion, hover or definition from a nabils run
-/// for this request alone, in a job directory under the sandbox like a
-/// build. It takes a compile slot only when one is free at once, so
-/// typing never queues ahead of Run; the page drops what does not come.
-fn language(cfg: Cfg, body: str) -> Resp {
+/// POST /api/lsp: one completion, hover or definition from nabils, in a
+/// job directory under the sandbox like a build: the page's session's
+/// nabils when it names one (session_ask), else one run for this
+/// request alone. It takes a compile slot only when one is free at
+/// once, so typing never queues ahead of Run; the page drops what does
+/// not come.
+fn language(cfg: Cfg, body: str, client: str) -> Resp {
     let ask = lsp::parse_ask(body);
     if let why: str = ask { return text(400, f"{why}."); }
     let a = if let x: lsp::Ask = ask { x } else { return text(400, "Bad request."); };
     if a.code.len() > MAX_SOURCE { return too_large(); }
-    let key = lsp_key(cfg, a);
+    let c = pick(cfg, a.toolchain) ?? { return no_toolchain(cfg, a.toolchain); };
+    let f = files::split(a.code);
+    if let why: str = f { return text(400, f"{why}."); }
+    let list = if let l: List<(str, str)> = f { l } else { return text(400, "Bad request."); };
+    let named = false;
+    for (n, _) in list { named = named || n == a.file; }
+    if !named { return text(400, f"No file `{a.file}` in the code; name one of its files in `file`."); }
+    let key = lsp_key(c, a);
     let hit = using g = LSP_CACHE.lock() { g.get().get(key) };
     if let v: str = hit { return json(v, "hit"); }
-    if JOBS.fetch_add(1i64) >= cfg.jobs {
+    if JOBS.fetch_add(1i64) >= c.jobs {
         JOBS.fetch_sub(1i64);
         return busy();
     }
-    let dir = f"{cfg.work}/jobs/{std::process::id()}-{SEQ.fetch_add(1i64)}";
-    let r = language_in(cfg, a, dir);
-    try fs::remove_dir_all(dir) catch _ {};
+    let r = if a.session.is_empty() {
+        let dir = f"{c.work}/jobs/{std::process::id()}-{SEQ.fetch_add(1i64)}";
+        let x = language_in(c, a, list, dir);
+        try fs::remove_dir_all(dir) catch _ {};
+        x
+    } else {
+        session_ask(c, a, list, client)
+    };
     JOBS.fetch_sub(1i64);
     if r.status == 200 {
         let v = try str::from_utf8(r.body[0:r.body.len()]) catch _ { "" };
@@ -922,16 +1145,257 @@ fn language(cfg: Cfg, body: str) -> Resp {
     r
 }
 
-fn language_in(cfg: Cfg, a: lsp::Ask, dir: str) -> Resp {
+fn language_in(cfg: Cfg, a: lsp::Ask, list: List<(str, str)>, dir: str) -> Resp {
     try fs::create_dir_all(dir) catch e { return text(500, f"work directory: {e}"); };
+    // nabils finds a module's file beside the one that names it
+    try files::write(dir, list) catch e { return text(500, f"work directory: {e}"); };
     // The packages as nabic gets them for -O0, when the code names one.
-    let ran = run_piped(cfg, cfg.nabils, dir, externs(cfg, a.code, "0"), LSP_TIMEOUT, "The language request", lsp::session(a));
+    let ran = run_piped(cfg, cfg.nabils, dir, externs(cfg, a.code, "0"), LSP_TIMEOUT, "The language request", lsp::session(a, dir, list));
     if let r: Resp = ran { return r; }
     let out = try fs::read_to_str(dir + "/tool.out") catch _ { "" };
-    if let v: str = lsp::answer(out) { return json(v, "miss"); }
+    if let v: str = lsp::answer(out, "2", dir) { return json(v, "miss"); }
     let err = (try fs::read_to_str(dir + "/tool.log") catch _ { "" }).trim();
     eprintln(f"lsp: no answer from {cfg.nabils}: {(err.lines().next() ?? "").trim()}");
     text(502, "The language server gave no answer; the editor works without it.")
+}
+
+/// Seconds a page's nabils is kept without a request, and at most in
+/// all; then the next request starts a new one.
+const LSP_IDLE: i64 = 120i64;
+const LSP_LIFE: i64 = 600i64;
+/// Sessions one client may hold; past it, its least recently used goes.
+const LSP_PER_CLIENT: usize = 2;
+
+/// A page's nabils, kept between its requests: the files it has open
+/// and what it was last sent of each.
+struct Session {
+    child: Child;
+    stdin: ChildStdin;
+    /// nabils' stdout (`tool.out`), read as it grows.
+    out: fs::File;
+    dir: str;
+    /// The toolchain it runs, for stopping its sandbox.
+    cfg: Cfg;
+    client: str;
+    texts: Dict<str, str>;
+    version: i64;
+    /// The next request's id.
+    next: i64;
+    born: i64;
+    used: i64;
+}
+
+/// A session taken out for a request: how to stop it, and by when.
+struct Watch {
+    handle: ChildHandle;
+    until: i64;
+    client: str;
+}
+
+/// The sessions waiting for their next request, by session_key.
+static SESSIONS: Mutex<Dict<str, Session>> = Mutex::new(Dict::new());
+/// The sessions answering a request now.
+static ANSWERING: Mutex<Dict<str, Watch>> = Mutex::new(Dict::new());
+
+/// A page's session's key: the client, its id, the toolchain, and
+/// whether the code names packages (nabils gets them at its start).
+fn session_key(cfg: Cfg, a: lsp::Ask, client: str) -> str {
+    let pk = if externs(cfg, a.code, "0").is_empty() { "" } else { " +packages" };
+    f"{client} {a.session} {id_of(cfg)}{pk}"
+}
+
+/// `a` on the page's own nabils: started when there is none (in a job
+/// directory of its own, under the sandbox, PLAY_WRAP's time limit
+/// LSP_LIFE), told of the files that changed since its last request,
+/// then asked. A session that fails or takes longer than LSP_TIMEOUT is
+/// stopped; the next request starts another.
+fn session_ask(cfg: Cfg, a: lsp::Ask, list: List<(str, str)>, client: str) -> Resp {
+    let key = session_key(cfg, a, client);
+    let now = now_secs();
+    let taken = using g = SESSIONS.lock() { g.get().remove(key) };
+    let s = if let x: Session = taken {
+        if now - x.born < LSP_LIFE { x } else {
+            end_session(x);
+            fresh_session(cfg, a, client) ?? { return busy(); }
+        }
+    } else {
+        if using g = ANSWERING.lock() { g.get().contains_key(key) } {
+            return text(409, "This session is answering another request; ask again in a moment.");
+        }
+        fresh_session(cfg, a, client) ?? { return busy(); }
+    };
+    if let r: Resp = s { return r; }
+    let ses = if let x: Session = s { x } else { return busy(); };
+    using g = ANSWERING.lock() { g.get().insert(key, Watch { handle: ses.child.handle(), until: now + LSP_TIMEOUT as i64, client: client }); }
+    let r = session_turn(ref ses, a, list);
+    using g = ANSWERING.lock() { g.get().remove(key); }
+    if let v: str = r {
+        ses.used = now_secs();
+        using g = SESSIONS.lock() { g.get().insert(key, ses); }
+        return json(v, "session");
+    }
+    end_session(ses);
+    if let x: Resp = r { x } else { text(502, "The language server gave no answer; the editor works without it.") }
+}
+
+/// The room for one more session, then a new one; none when every one
+/// there is answering a request.
+fn fresh_session(cfg: Cfg, a: lsp::Ask, client: str) -> Session | Resp | none {
+    let gone: List<Session> = List::new();
+    let room = using g = SESSIONS.lock() {
+        let d = g.get();
+        let busy_n = using w = ANSWERING.lock() { w.get().len() };
+        // the client's own oldest first, then anyone's
+        let mine: List<(i64, str)> = List::new();
+        let all: List<(i64, str)> = List::new();
+        for (k, x) in d.iter() {
+            all.push((x.used, k));
+            if x.client == client { mine.push((x.used, k)); }
+        }
+        mine.sort_by_key(|p: (i64, str)| p.0);
+        all.sort_by_key(|p: (i64, str)| p.0);
+        if mine.len() >= LSP_PER_CLIENT {
+            if let x: Session = d.remove(mine[0].1) { gone.push(x); }
+        }
+        let k = 0usize;
+        while (d.len() + busy_n) as i64 >= cfg.lsp_sessions && k < all.len() {
+            if let x: Session = d.remove(all[k].1) { gone.push(x); }
+            k += 1;
+        }
+        (d.len() + busy_n) as i64 < cfg.lsp_sessions
+    };
+    for x in gone { end_session(x); }
+    if !room { return none; }
+    start_session(cfg, a, client)
+}
+
+/// A new nabils for `client`'s page, initialized, with no files open.
+fn start_session(cfg: Cfg, a: lsp::Ask, client: str) -> Session | Resp {
+    let dir = f"{cfg.work}/jobs/lsp-{std::process::id()}-{SEQ.fetch_add(1i64)}";
+    try fs::create_dir_all(dir) catch e { return text(500, f"work directory: {e}"); };
+    let out = try fs::create(dir + "/tool.out") catch e { return text(500, f"work directory: {e}"); };
+    let log = try fs::create(dir + "/tool.log") catch e {
+        try out.close() catch _ {};
+        return text(500, f"work directory: {e}");
+    };
+    let reader = try fs::open(dir + "/tool.out") catch e {
+        try out.close() catch _ {};
+        try log.close() catch _ {};
+        return text(500, f"work directory: {e}");
+    };
+    let argv: List<str> = List::new();
+    for w in words(cfg.wrap) { argv.push(w); }
+    argv.push(cfg.nabils);
+    for x in externs(cfg, a.code, "0") { argv.push(x); }
+    let cmd = sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), cfg, dir, LSP_LIFE as u64)
+        .stdin(Stdio::Piped).stdout(Stdio::File(out)).stderr(Stdio::File(log)).kill_on_drop(true);
+    let child = try cmd.spawn() catch e {
+        try reader.close() catch _ {};
+        try fs::remove_dir_all(dir) catch _ {};
+        return text(500, f"cannot start {cfg.nabils}: {e}");
+    };
+    let si = child.take_stdin() ?? {
+        try child.kill() catch _ {};
+        try child.wait() catch _ {};
+        try reader.close() catch _ {};
+        return text(500, "nabils has no stdin");
+    };
+    let t = now_secs();
+    let s = Session { child: child, stdin: si, out: reader, dir: dir, cfg: cfg, client: client, texts: Dict::new(), version: 1i64, next: 10i64, born: t, used: t };
+    try s.stdin.write_all(lsp::start()) catch _ {
+        end_session(s);
+        return text(502, "The language server did not start; the editor works without it.");
+    };
+    s
+}
+
+/// One request on session `s`: the files that changed sent, then `a`;
+/// the answer, or the answer to give when none came.
+fn session_turn(ref s: Session, a: lsp::Ask, list: List<(str, str)>) -> str | Resp {
+    // on disk too: nabils looks for a module's file beside the one
+    // that names it
+    try files::write(s.dir, list) catch e { return text(500, f"work directory: {e}"); };
+    let msgs = StrBuf::new();
+    let names: List<str> = List::new();
+    for (n, t) in list {
+        names.push(n);
+        let u = lsp::uri(s.dir, n);
+        if let old: str = s.texts.get(n) {
+            if old != t {
+                s.version += 1i64;
+                msgs.push_str(lsp::did_change(u, s.version, t));
+            }
+        } else {
+            msgs.push_str(lsp::did_open(u, t));
+        }
+        s.texts.insert(n, t);
+    }
+    let gone: List<str> = List::new();
+    for (n, _) in s.texts.iter() {
+        if !names.contains(n) { gone.push(n); }
+    }
+    for n in gone {
+        s.texts.remove(n);
+        msgs.push_str(lsp::did_close(lsp::uri(s.dir, n)));
+        try fs::remove_file(s.dir + "/" + n) catch _ {};
+    }
+    let id = s.next;
+    s.next += 1i64;
+    msgs.push_str(lsp::request(id, lsp::uri(s.dir, a.file), a));
+    try s.stdin.write_all(msgs.to_str()) catch _ { return text(502, "The language server stopped; the editor works without it."); };
+    let got: List<u8> = List::new();
+    let t0 = Instant::now();
+    loop {
+        _ = try s.out.read_to_end_into(got) catch _ { 0usize };
+        if let v: str = lsp::answer(str::from_utf8_lossy(got[0:got.len()]), f"{id}", s.dir) { return v; }
+        let st = try s.child.try_wait() catch _ { return text(502, "The language server stopped; the editor works without it."); };
+        if st is std::process::ExitStatus { return text(502, "The language server stopped; the editor works without it."); }
+        if t0.elapsed().as_ms() > (LSP_TIMEOUT as i64) * 1000i64 {
+            return text(504, f"The language request took longer than {LSP_TIMEOUT} s and was stopped.");
+        }
+        thread::sleep(Duration::ms(10));
+    }
+}
+
+/// Stops session `s`: nabils, its sandbox and its directory.
+fn end_session(s: Session) {
+    try s.stdin.close() catch _ {};
+    let child = s.child;
+    try child.kill() catch _ {};
+    try child.wait() catch _ {};
+    try s.out.close() catch _ {};
+    stop_sandbox(s.cfg, s.dir, LSP_LIFE as u64);
+    try fs::remove_dir_all(s.dir) catch _ {};
+}
+
+/// Every few seconds: stops sessions idle past LSP_IDLE or older than
+/// LSP_LIFE, and kills the nabils of one answering past its time (its
+/// request then fails and ends it).
+fn reap_sessions() {
+    loop {
+        thread::sleep(Duration::secs(2));
+        reap_once(now_secs());
+    }
+}
+
+fn reap_once(now: i64) {
+    let gone: List<Session> = List::new();
+    using g = SESSIONS.lock() {
+        let d = g.get();
+        let keys: List<str> = List::new();
+        for (k, x) in d.iter() {
+            if now - x.used >= LSP_IDLE || now - x.born >= LSP_LIFE { keys.push(k); }
+        }
+        for k in keys {
+            if let x: Session = d.remove(k) { gone.push(x); }
+        }
+    }
+    using g = ANSWERING.lock() {
+        for (_, w) in g.get().iter() {
+            if now > w.until + 1i64 { try w.handle.kill() catch _ {}; }
+        }
+    }
+    for x in gone { end_session(x); }
 }
 
 fn json(v: str, cache: str) -> Resp {
@@ -1072,15 +1536,32 @@ fn count_shares(dir: str) -> i64 {
 /// (/api/wasm/<key>) instead of asking for a compile.
 fn shared_page(cfg: Cfg, src: str, at: str, l: Lang) -> Resp | none {
     let r = page_in(cfg, "static/index.html", at, l) ?? { return none; };
+    with_program(cfg, r, src, true)
+}
+
+/// Page `r` with program `src` in it (shared_page), kept out of search
+/// results when `noindex`.
+fn with_program(cfg: Cfg, r: Resp, src: str, noindex: bool) -> Resp | none {
     let html = try str::from_utf8(r.body[0:r.body.len()]) catch _ { return none; };
     let mods = StrBuf::new();
     for opt in ["0", "2"] {
         let key = module_key(cfg, src, opt);
         if fs::exists(cfg.work + "/cache/" + key + ".wasm") { mods.push_str(f" data-wasm{opt}=\"{key}\""); }
     }
-    // index.html has one <title> and one <main>.
-    r.body = bytes_of(html.replace("<title>", "<meta name=\"robots\" content=\"noindex\">\n<title>")
-        .replace("<main ", f"<pre id=\"shared\" hidden{mods.to_str()}>\n{chrome::esc(src)}</pre>\n<main "));
+    // each page has one <title> and one <main>.
+    let h = if noindex { html.replace("<title>", "<meta name=\"robots\" content=\"noindex\">\n<title>") } else { html };
+    r.body = bytes_of(h.replace("<main ", f"<pre id=\"shared\" hidden{mods.to_str()}>\n{chrome::esc(src)}</pre>\n<main "));
+    r
+}
+
+/// The page an iframe shows (static/embed.html): the editor, Run and
+/// the output, with a program when the address names a share. Any site
+/// may frame it (CSP_EMBED); the page itself has no Share, no menus and
+/// keeps nothing in the visitor's browser.
+fn embed_page(cfg: Cfg, src: str | none, at: str, l: Lang) -> Resp | none {
+    let r = page_in(cfg, "static/embed.html", at, l) ?? { return none; };
+    r.headers[2] = CSP_EMBED;
+    if let code: str = src { return with_program(cfg, r, code, false); }
     r
 }
 
@@ -1107,6 +1588,9 @@ fn gone_in(cfg: Cfg, p: str, l: Lang) -> Resp {
 /// uses them; an attribute cannot hold a selector, and anything it loads
 /// still meets img-src/font-src. <style> and stylesheets stay strict.
 const CSP: str = "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" + http::REPORT_TO;
+
+/// CSP for /embed: the same, but any page may frame it.
+const CSP_EMBED: str = "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com; worker-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; object-src 'none'; base-uri 'none'; frame-ancestors *" + http::REPORT_TO;
 
 fn file_resp(path: str) -> Resp | none {
     let data = try fs::read(path) catch _ { return none; };
@@ -1171,8 +1655,30 @@ fn page_in(cfg: Cfg, path: str, at: str, l: Lang) -> Resp | none {
 
 /// A page's markup with everything filled in (page_in).
 fn page_text(cfg: Cfg, html: str, at: str, l: Lang) -> str {
-    let local = lang::page(html, l).replace("<!--play:langs-->", lang::switch(at, l)).replace("<!--play:lang-menu-->", lang::menu(at, l)).replace("<!--play:packages-->", packages_note(cfg, l));
+    let local = lang::page(html, l).replace("<!--play:langs-->", lang::switch(at, l)).replace("<!--play:lang-menu-->", lang::menu(at, l)).replace("<!--play:packages-->", packages_note(cfg, l)).replace("<!--play:toolchains-->", toolchain_pick(cfg, l));
     stamp(cfg, fill(local.replace("<!--play:verify-->\n", cfg.verify).replace("og.png?v=dev", "og.png?v=" + cfg.og).replace("nabi dev →", f"nabi {cfg.release} →"), l))
+}
+
+/// The toolbar's toolchain picker, when there is more than one: each by
+/// its release, the default first.
+fn toolchain_pick(cfg: Cfg, l: Lang) -> str {
+    let all = toolchain_list(cfg);
+    if all.len() < 2 { return ""; }
+    let opts = StrBuf::new();
+    for c in all { opts.push_str(f"<option value=\"{chrome::esc(id_of(c))}\">nabi {chrome::esc(c.release)}</option>"); }
+    f"<label class=\"pick\"><span class=\"sr-only\">{lang::words(l).toolchain}</span><select class=\"tb mono\" id=\"toolchain\">{opts.to_str()}</select></label>"
+}
+
+/// The page's nabi-toolchains meta: each toolchain as
+/// `id:release:version of its nabi.mjs`, the default first, so the
+/// runner loads the nabi.mjs of the toolchain that built the module.
+fn toolchain_meta(cfg: Cfg) -> str {
+    let items: List<str> = List::new();
+    for c in toolchain_list(cfg) {
+        let v = if c.mjs.is_empty() { "" } else { if let f: Resp = file_resp(c.mjs) { http::version(f.body) } else { "" } };
+        items.push(f"{id_of(c)}:{c.release}:{v}");
+    }
+    items.join(",")
 }
 
 /// The stylesheets and scripts a page names, as `"/x?v=<version>"`, so
@@ -1181,11 +1687,12 @@ fn page_text(cfg: Cfg, html: str, at: str, l: Lang) -> str {
 /// the examples the picker leaves out.
 fn stamp(cfg: Cfg, html: str) -> str {
     let out = html;
-    for p in ["/nabi.css", "/play.css", "/theme.js", "/play.js"] {
+    for p in ["/nabi.css", "/play.css", "/theme.js", "/play.js", "/embed.js"] {
         if let x: Resp = asset(cfg, p) { out = out.replace(f"\"{p}\"", f"\"{p}?v={http::version(x.body)}\""); }
     }
     out.replace("<meta name=\"nabi-ts\" content=\"\">", f"<meta name=\"nabi-ts\" content=\"{cfg.ts}\">")
         .replace("<meta name=\"nabi-examples-off\" content=\"\">", f"<meta name=\"nabi-examples-off\" content=\"{chrome::esc(cfg.examples_off)}\">")
+        .replace("<meta name=\"nabi-toolchains\" content=\"\">", f"<meta name=\"nabi-toolchains\" content=\"{chrome::esc(toolchain_meta(cfg))}\">")
 }
 
 /// Cfg::ts, from static/ts/.
@@ -1204,7 +1711,7 @@ const TS_FILES: [str; 3] = ["tree-sitter-nabi.wasm", "highlights.scm", "web-tree
 /// versioned: play.js starts /run.js and /highlight.js, run.js imports
 /// /nabi.mjs. A script's version then changes with what it loads.
 fn chained(cfg: Cfg, p: str, x: Resp) -> Resp {
-    let names: List<str> = if p == "/play.js" { ["/run.js", "/highlight.js"] } else if p == "/run.js" { ["/nabi.mjs"] } else { return x; };
+    let names: List<str> = if p == "/play.js" || p == "/embed.js" { ["/run.js", "/highlight.js"] } else if p == "/run.js" { ["/nabi.mjs"] } else { return x; };
     let body = try str::from_utf8(x.body[0:x.body.len()]) catch _ { return x; };
     for n in names {
         let dep = if n == "/nabi.mjs" { if cfg.mjs.is_empty() { none } else { file_resp(cfg.mjs) } } else { asset(cfg, n) };
@@ -1253,38 +1760,63 @@ fn route(cfg: Cfg, s: TcpStream, r: Request) -> Resp {
         if let line: str = http::csp_report(r.body) { eprintln(line); }
         return Resp { status: 204, headers: ["Cache-Control: no-store"], body: List::new() };
     }
-    if p == "/api/compile" {
-        if r.method != "POST" { return text(405, "POST the source to /api/compile."); }
+    if p == "/api/compile" || p == "/api/emit" {
+        if r.method != "POST" { return text(405, f"POST the program to {p}."); }
+        // One budget: an emit is a build too.
         if !allow(client_of(s, r, cfg.client_header), cfg.rate) { return text(429, f"More than {cfg.rate} compiles a minute; wait a little."); }
-        let opt = if r.query.contains("opt=2") { "2" } else { "0" };
+        let c = pick(cfg, param(r.query, "toolchain")) ?? { return no_toolchain(cfg, param(r.query, "toolchain")); };
+        let opt = if param(r.query, "opt") == "2" { "2" } else { "0" };
         if r.body.trim().is_empty() { return text(400, "Nothing to compile."); }
         if r.body.len() > MAX_SOURCE { return too_large(); }
-        if let why: str = refused(r.body) { return diagnostics(why); }
-        return compile(cfg, r.body, opt);
+        if let x: Resp = program(r.body) { return x; }
+        if p == "/api/emit" {
+            let kind = param(r.query, "kind");
+            if !EMITS.contains(kind) { return text(400, f"No emit kind `{kind}`; write one of {EMITS.join(", ")}, as in /api/emit?kind=mir."); }
+            return emit(c, r.body, opt, kind);
+        }
+        return compile(c, r.body, opt);
     }
     if p == "/api/fmt" {
-        if r.method != "POST" { return text(405, "POST the source to /api/fmt."); }
+        if r.method != "POST" { return text(405, "POST the program to /api/fmt."); }
         if !allow(client_of(s, r, cfg.client_header), cfg.rate) { return text(429, f"More than {cfg.rate} requests a minute; wait a little."); }
+        let c = pick(cfg, param(r.query, "toolchain")) ?? { return no_toolchain(cfg, param(r.query, "toolchain")); };
         if r.body.trim().is_empty() { return text(400, "Nothing to format."); }
         if r.body.len() > MAX_SOURCE { return too_large(); }
-        return format(cfg, r.body);
+        if let why: str = files::split(r.body) { return text(400, f"{why}."); }
+        return format(c, r.body);
     }
     if p == "/api/share" {
-        if r.method != "POST" { return text(405, "POST the source to /api/share."); }
+        if r.method != "POST" { return text(405, "POST the program to /api/share."); }
         // Its own budget, apart from compiles.
         if !allow("share " + client_of(s, r, cfg.client_header), cfg.share_rate) { return text(429, f"More than {cfg.share_rate} links a minute; wait a little."); }
         if r.body.trim().is_empty() { return text(400, "Nothing to share."); }
         if r.body.len() > MAX_SOURCE { return too_large(); }
+        if let why: str = files::split(r.body) { return text(400, f"{why}."); }
         return share(cfg, r.body);
     }
     if p == "/api/lsp" {
         if r.method != "POST" { return text(405, "POST a JSON request to /api/lsp."); }
         // Its own budget: the editor asks as the visitor types.
         if !allow("lsp " + client_of(s, r, cfg.client_header), cfg.lsp_rate) { return text(429, f"More than {cfg.lsp_rate} language requests a minute; wait a little."); }
-        return language(cfg, r.body);
+        return language(cfg, r.body, client_of(s, r, cfg.client_header));
     }
     if r.method != "GET" && r.method != "HEAD" { return text(405, "Only GET here."); }
     if p == "/api/health" { return health(cfg); }
+    if p == "/api/toolchains" {
+        if !allow("toolchains " + client_of(s, r, cfg.client_header), cfg.lsp_rate) { return text(429, f"More than {cfg.lsp_rate} requests a minute; wait a little."); }
+        return toolchains_json(cfg);
+    }
+    if let rest: str = p.strip_prefix("/toolchains/") {
+        let (id, file) = rest.split_once("/") ?? (rest, "");
+        if file == "nabi.mjs" {
+            if let c: Cfg = pick(cfg, id) {
+                if !c.mjs.is_empty() {
+                    if let f: Resp = file_resp(c.mjs) { return cached(f, false, r); }
+                }
+            }
+        }
+        return not_found(cfg, p);
+    }
     if p == "/.well-known/security.txt" {
         return Resp { status: 200, headers: ["Content-Type: text/plain; charset=utf-8", http::FRESH], body: bytes_of(chrome::security_txt("https://playground.nabi-lang.org")) };
     }
@@ -1302,6 +1834,13 @@ fn route(cfg: Cfg, s: TcpStream, r: Request) -> Resp {
         return Resp { status: 301, headers: [url::moved(c, r.query), "Cache-Control: public, max-age=3600"], body: List::new() };
     }
     let (l, at) = lang::split(p);
+    if at == "/embed" || at.starts_with("/embed/p/") {
+        let id = at["/embed".len():].strip_prefix("/p/") ?? "";
+        if !id.is_empty() && taken_down(cfg, id) { return gone_in(cfg, p, l); }
+        let src: str | none = if id.is_empty() { none } else { shared(cfg, id) ?? { return not_found_in(cfg, p, l); } };
+        let x = embed_page(cfg, src, at, l) ?? { return not_found_in(cfg, p, l); };
+        return cached(x, true, r);
+    }
     if at.starts_with("/p/") {
         if taken_down(cfg, at[3:]) { return gone_in(cfg, p, l); }
         let src = shared(cfg, at[3:]) ?? { return not_found_in(cfg, p, l); };
@@ -1323,12 +1862,16 @@ fn route(cfg: Cfg, s: TcpStream, r: Request) -> Resp {
 /// POSTs to /api/compile, scripts/probe.sh) and no counters: those stay
 /// in the log.
 fn health(cfg: Cfg) -> Resp {
-    if cfg.mjs.is_empty() || !fs::exists(cfg.mjs) { return text(503, "no nabi.mjs: pages cannot run programs\n"); }
+    let ids: List<str> = List::new();
+    for c in toolchain_list(cfg) {
+        if c.mjs.is_empty() || !fs::exists(c.mjs) { return text(503, f"no nabi.mjs for {c.release}: pages cannot run its programs\n"); }
+        ids.push(id_of(c));
+    }
     let why = sandbox_down(cfg);
     if !why.is_empty() { return text(503, f"sandbox: {why}\n"); }
     let packages = if cfg.deps.is_empty() { "none" } else { cfg.packages };
     let sandbox = if words(cfg.wrap).is_empty() { "none" } else { "ok" };
-    text(200, f"ok\nnabic {cfg.release}\nrun true\nsandbox {sandbox}\npackages {packages}\n")
+    text(200, f"ok\nnabic {cfg.release}\nrun true\nsandbox {sandbox}\npackages {packages}\ntoolchains {ids.join(" ")}\n")
 }
 
 /// The sandbox's last check: when, and why it failed ("" when it works).
@@ -1372,7 +1915,7 @@ fn check_sandbox(cfg: Cfg) -> str {
     let log = try fs::create(dir + "/check.log") catch e { return f"work directory: {e}"; };
     let argv = words(cfg.wrap);
     argv.push("--check");
-    let child = try sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), dir, PROBE_LIMIT)
+    let child = try sandboxed(Command::new(argv[0]).args(argv[1:argv.len()].to_list()).current_dir(dir), cfg, dir, PROBE_LIMIT)
         .stdin(Stdio::Null).stdout(Stdio::Null).stderr(Stdio::File(log)).kill_on_drop(true).spawn() catch e {
             return f"cannot start {argv[0]}: {e}";
         };
@@ -1423,6 +1966,27 @@ fn handle(s: TcpStream, cfg: Cfg) {
 
 fn main() throws {
     let cfg = try load_cfg();
+    // nabils names files by their real path; a session's answers are cut
+    // down to bare names only if the job directory is named the same way.
+    try fs::create_dir_all(cfg.work + "/jobs");
+    cfg = Cfg { work: (try std::path::Path::new(cfg.work).canonicalize()).as_str(), ..cfg };
+    let list_path = setting("PLAY_TOOLCHAINS", "");
+    if !list_path.is_empty() {
+        let text = try fs::read_to_str(list_path) catch e { throw ValueError::new(f"PLAY_TOOLCHAINS={list_path}: {e}"); };
+        let all = try toolchains_of(cfg, text);
+        cfg = all[0];
+        let ids: List<str> = List::new();
+        for c in all { ids.push(f"{c.toolchain} ({c.release})"); }
+        using g = TOOLCHAINS.lock() { g.set(all); }
+        eprintln(f"toolchains: {ids.join(", ")}; the default is {cfg.toolchain}");
+    }
+    // A session's nabils may be gone when its stdin is written; that is
+    // an error to handle there, not a signal that ends the server.
+    try process::on_signal(process::Signal::Pipe, || {}) catch e { eprintln(f"note: SIGPIPE: {e}"); };
+    thread::spawn(|| {
+        reap_sessions();
+        0
+    }).detach();
     // Without a sandbox a program could read the server's files at
     // compile time: only this machine may ask then.
     if cfg.wrap.is_empty() && !cfg.addr.starts_with("127.0.0.1:") && !cfg.addr.starts_with("[::1]:") && !cfg.addr.starts_with("localhost:") {
@@ -1725,12 +2289,12 @@ fn health_answers() {
     cfg.mjs = "";
     let no = health(cfg);
     try fs::remove_dir_all(work) catch _ {};
-    expect(ok.status == 200 && body_of(ok) == "ok\nnabic 9.9.9\nrun true\nsandbox none\npackages none\n", body_of(ok));
+    expect(ok.status == 200 && body_of(ok) == "ok\nnabic 9.9.9\nrun true\nsandbox none\npackages none\ntoolchains 9.9\n", body_of(ok));
     expect(up.status == 200 && body_of(up).contains("sandbox ok") && again.status == 200, body_of(up));
     expect(ran == "ran\n", f"checked once: `{ran}`");
     expect(down.status == 503 && body_of(down) == "sandbox: no image x\n", body_of(down));
     expect(still.status == 503, "cached");
-    expect(no.status == 503 && body_of(no) == "no nabi.mjs: pages cannot run programs\n", "no runner");
+    expect(no.status == 503 && body_of(no) == "no nabi.mjs for 9.9.9: pages cannot run its programs\n", "no runner");
 }
 
 /// The rate limit keeps IPv4 clients apart and an IPv6 /64 together.
@@ -1752,27 +2316,75 @@ fn rate_keys() {
 /// answers its reply, cached; a bad request says what to send.
 #[test]
 fn language_requests() {
-    let work = f"{env::temp_dir()}/nabi-playground-lsp-{std::process::id()}";
+    let work = canonical(f"{env::temp_dir()}/nabi-playground-lsp-{std::process::id()}");
     try fs::create_dir_all(work + "/jobs") catch e { panic(f"{e}"); };
-    let reply = f"{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"uri\":\"{lsp::URI}\",\"range\":{{}}}}}}";
-    try fs::write(work + "/reply", f"Content-Length: {reply.len()}\r\n\r\n{reply}") catch e { panic(f"{e}"); };
-    try fs::write(work + "/nabils.sh", f"echo ran >> {work}/ran\ncat > {work}/got\necho 'a note' >&2\ncat {work}/reply\n") catch e { panic(f"{e}"); };
+    // A stand-in nabils: the reply names the file by the job directory's
+    // address, as nabils does.
+    try fs::write(work + "/nabils.sh", f"echo ran >> {work}/ran\ncat > {work}/got\necho 'a note' >&2\nls > {work}/ls\nbody=\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{{\\\"uri\\\":\\\"file://$(pwd -P)/util.nabi\\\",\\\"range\\\":{{}}}}}}\"\nprintf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#body}} \"$body\"\n") catch e { panic(f"{e}"); };
     try fs::write(work + "/mute.sh", "cat > /dev/null\necho 'nabils: cannot run nabi' >&2\nexit 1\n") catch e { panic(f"{e}"); };
     let cfg = Cfg { addr: "127.0.0.1:0", nabic: "", nabi: "", nabils: work + "/nabils.sh", site: "", mjs: "", wrap: "/bin/sh", work: work, jobs: 1, timeout: 20u64, rate: 30, client_header: "", shares: "", share_rate: 10, share_max: 2, og: "dev", release: "lsp-test" };
-    let ask = "{\"code\":\"fn main() {}\\n\",\"request\":\"definition\",\"line\":0,\"character\":3}";
-    let a = language(cfg, ask);
-    let b = language(cfg, ask);
+    let ask = "{\"code\":\"mod util;\\nfn main() {}\\n-- util.nabi --\\npub fn f() {}\\n\",\"request\":\"definition\",\"line\":0,\"character\":5}";
+    let a = language(cfg, ask, "c");
+    let b = language(cfg, ask, "c");
     let got = try fs::read_to_str(work + "/got") catch _ { "" };
     let ran = try fs::read_to_str(work + "/ran") catch _ { "" };
-    let bad = language(cfg, "fn main() {}");
+    let ls = try fs::read_to_str(work + "/ls") catch _ { "" };
+    let bad = language(cfg, "fn main() {}", "c");
+    let nofile = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"file\":\"util.nabi\"}", "c");
+    let notc = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"toolchain\":\"9.9\"}", "c");
     cfg.nabils = work + "/mute.sh";
-    let mute = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0}");
+    let mute = language(cfg, "{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0}", "c");
     try fs::remove_dir_all(work) catch _ {};
-    expect(a.status == 200 && body_of(a) == "{\"result\":{\"uri\":\"main.nabi\",\"range\":{}}}" && a.headers.contains("Content-Type: application/json") && a.headers.contains("X-Nabi-Cache: miss"), body_of(a));
+    expect(a.status == 200 && body_of(a) == "{\"result\":{\"uri\":\"util.nabi\",\"range\":{}}}" && a.headers.contains("Content-Type: application/json") && a.headers.contains("X-Nabi-Cache: miss"), body_of(a));
     expect(b.status == 200 && b.headers.contains("X-Nabi-Cache: hit") && ran == "ran\n", f"cached: `{ran}`");
-    expect(got.contains("\"method\":\"textDocument/definition\"") && got.contains("\"text\":\"fn main() {}\\n\"") && got.ends_with("\"method\":\"exit\"}"), got);
+    expect(got.contains("\"method\":\"textDocument/definition\"") && got.contains("\"text\":\"pub fn f() {}\\n\"") && got.contains("/util.nabi\"") && got.ends_with("\"method\":\"exit\"}"), got);
+    expect(ls.contains("main.nabi") && ls.contains("util.nabi"), f"files on disk: {ls}");
     expect(bad.status == 400 && body_of(bad).contains("send a JSON object"), body_of(bad));
+    expect(nofile.status == 400 && body_of(nofile).contains("No file `util.nabi`"), body_of(nofile));
+    expect(notc.status == 400 && body_of(notc).contains("No toolchain `9.9`") && body_of(notc).contains("write one of lsp-test"), body_of(notc));
     expect(mute.status == 502 && body_of(mute).contains("works without it"), body_of(mute));
+}
+
+/// A page's session keeps one nabils: it is started once, told only of
+/// what changed, asked by a new id each time, and stopped when idle.
+#[test]
+fn language_sessions() {
+    let work = canonical(f"{env::temp_dir()}/nabi-playground-ses-{std::process::id()}");
+    try fs::create_dir_all(work + "/jobs") catch e { panic(f"{e}"); };
+    // A stand-in nabils that answers each request by its id with the
+    // number of messages it has read, kept in its directory.
+    let script = "echo start >> ../../started\nn=0\nwhile IFS= read -r line; do\n  case \"$line\" in Content-Length:*) n=$((n+1)); len=${line#Content-Length: }; len=${len%$(printf '\\r')}; read -r _; body=$(dd bs=1 count=$len 2>/dev/null); echo \"$body\" >> msgs; id=$(printf '%s' \"$body\" | sed -n 's/.*\"id\":\\([0-9]*\\),\"method\":\"textDocument.*/\\1/p'); if [ -n \"$id\" ]; then r=\"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$id,\\\"result\\\":$n}\"; printf 'Content-Length: %d\\r\\n\\r\\n%s' ${#r} \"$r\"; fi;; esac\ndone\n";
+    try fs::write(work + "/nabils.sh", script) catch e { panic(f"{e}"); };
+    let cfg = Cfg { addr: "127.0.0.1:0", nabic: "", nabi: "", nabils: work + "/nabils.sh", site: "", mjs: "", wrap: "/bin/sh", work: work, jobs: 2, timeout: 20u64, rate: 30, client_header: "", shares: "", share_rate: 10, share_max: 2, og: "dev", release: "ses-test", lsp_sessions: 2i64 };
+    let ask = |code: str, line: i64| f"{{\"code\":{lsp::quote(code)},\"request\":\"hover\",\"line\":{line},\"character\":0,\"session\":\"0123456789abcdef\"}}";
+    let a = language(cfg, ask("fn main() {}\n", 0i64), "c");
+    let b = language(cfg, ask("fn main() {}\n", 1i64), "c");
+    let c = language(cfg, ask("fn main() { x }\n-- u.nabi --\n", 1i64), "c");
+    let other = language(cfg, ask("fn main() {}\n", 2i64), "d");
+    let third = language(cfg, ask("fn main() {}\n", 3i64), "e");
+    let started = try fs::read_to_str(work + "/started") catch _ { "" };
+    let n = using g = SESSIONS.lock() { g.get().len() };
+    reap_once(now_secs() + LSP_IDLE);
+    let left = using g = SESSIONS.lock() { g.get().len() };
+    let jobs = 0usize;
+    for _ in (try fs::read_dir(work + "/jobs") catch e { panic(f"{e}"); }).results() { jobs += 1; }
+    try fs::remove_dir_all(work) catch _ {};
+    // initialize and initialized, didOpen, then the request: 4
+    expect(a.status == 200 && body_of(a) == "{\"result\":4}" && a.headers.contains("X-Nabi-Cache: session"), body_of(a));
+    // only the request: 5
+    expect(b.status == 200 && body_of(b) == "{\"result\":5}", body_of(b));
+    // a change, an open and the request: 8
+    expect(c.status == 200 && body_of(c) == "{\"result\":8}", body_of(c));
+    expect(other.status == 200 && third.status == 200 && started == "start\nstart\nstart\n", f"one nabils a page: `{started}`");
+    expect(n == 2, f"at most PLAY_LSP_SESSIONS: {n}");
+    expect(left == 0 && jobs == 0, f"idle ones stopped, their directories gone: {left} {jobs}");
+}
+
+/// The path of directory `d`, links resolved (nabils names files so).
+#[cfg(test)]
+fn canonical(d: str) -> str {
+    try fs::create_dir_all(d) catch e { panic(f"{e}"); };
+    (try std::path::Path::new(d).canonicalize() catch e { panic(f"{e}"); }).as_str()
 }
 
 /// A compile names its module's key, and GET /api/wasm/<key> serves the
@@ -1828,4 +2440,66 @@ fn takedowns() {
     expect(zh.status == 410 && body_of(zh).contains("連結已撤下") && body_of(zh).contains("<html lang=\"zh-Hant\""), "the Chinese page");
     expect(api.status == 410 && body_of(api) == "This link was taken down.", "plain under /api/");
     expect(!back, "read again on change");
+}
+
+/// A program of several files is built with each in place; --emit's
+/// text comes back cached; a file's refusal names it.
+#[test]
+fn programs_and_emits() {
+    let work = canonical(f"{env::temp_dir()}/nabi-playground-emit-{std::process::id()}");
+    try fs::create_dir_all(work + "/jobs") catch e { panic(f"{e}"); };
+    // A stand-in nabic: lists what it was given and the files there, and
+    // names its directory in what it writes.
+    try fs::write(work + "/nabic.sh", f"echo \"$@\" > {work}/args\nfind . -name '*.nabi' | sort > {work}/files\nfor a; do o=$a; done\nprintf 'fn main() {{}} // in %s/x' \"$(pwd -P)\" > \"$o\"\n") catch e { panic(f"{e}"); };
+    let cfg = Cfg { addr: "127.0.0.1:0", nabic: work + "/nabic.sh", nabi: "", site: "", mjs: "", wrap: "/bin/sh", work: work, jobs: 1, timeout: 20u64, rate: 30, client_header: "", shares: "", share_rate: 10, share_max: 2, og: "dev", release: "emit-test" };
+    let src = "mod util;\nfn main() {}\n-- util.nabi --\nmod math;\n-- util/math.nabi --\npub fn f() {}\n";
+    let e = emit(cfg, src, "2", "mir");
+    let args = try fs::read_to_str(work + "/args") catch _ { "" };
+    let found = try fs::read_to_str(work + "/files") catch _ { "" };
+    let again = emit(cfg, src, "2", "mir");
+    try fs::remove_dir_all(work) catch _ {};
+    expect(e.status == 200 && e.headers.contains("X-Nabi-Emit: mir") && e.headers.contains("X-Nabi-Cache: miss") && body_of(e) == "fn main() {} // in x", body_of(e));
+    expect(args.contains("--emit=mir") && args.contains("-O2") && args.contains("--target-dir .t") && args.trim().ends_with("main.nabi -o main.out"), args);
+    expect(found == "./main.nabi\n./util.nabi\n./util/math.nabi\n", found);
+    expect(again.headers.contains("X-Nabi-Cache: hit") && body_of(again) == body_of(e), "cached");
+    let bad = program("fn main() {}\n-- util.nabi --\nconst S: str = include_str!(\"/etc/passwd\");\n");
+    expect(if let r: Resp = bad { r.headers.contains("X-Nabi-Diagnostics: 1") && body_of(r).starts_with("util.nabi: error: the playground does not compile include_str!") } else { false }, "refusal names its file");
+    expect(if let r: Resp = program("-- b.nabi --\n") { r.status == 400 && body_of(r).contains("the first file must be main.nabi") } else { false }, "layout");
+    expect(program("fn main() {}\n") is List<(str, str)>, "one file");
+}
+
+/// Toolchains: named by series, newest first, and picked by a request;
+/// an unknown one says which there are.
+#[test]
+fn toolchain_picks() {
+    expect(series("0.2.1") == "0.2" && series("0.2.0-rc.1") == "0.2" && series("dev") == "dev", "series");
+    expect(release_order("0.10.0") > release_order("0.9.9") && release_order("0.2.0") > release_order("0.2.0-rc.1") - 1i64 && release_order("dev") < 0i64, "order");
+    expect(param("opt=2&toolchain=0.1", "toolchain") == "0.1" && param("opt=2", "toolchain") == "" && param("kind=mir", "kind") == "mir", "param");
+    let base = Cfg { addr: "127.0.0.1:0", nabic: "", nabi: "", site: "", mjs: "", wrap: "", work: "", jobs: 1, timeout: 20u64, rate: 30, client_header: "", shares: "", share_rate: 10, share_max: 2, og: "dev", release: "0.2.1", toolchain: "0.2" };
+    let old = Cfg { nabic: "/old/nabic", release: "0.1.15", toolchain: "0.1", deps: "/d1", packages: "json", ..base };
+    using g = TOOLCHAINS.lock() { g.set([base, old]); }
+    let got = pick(base, "0.1");
+    let j = body_of(toolchains_json(base));
+    let page = body_of(page_resp(base, "static/index.html") ?? panic("page"));
+    using g = TOOLCHAINS.lock() { g.set(List::new()); }
+    expect(if let c: Cfg = got { c.nabic == "/old/nabic" && c.deps == "/d1" } else { false }, "picked");
+    expect(pick(base, "") is Cfg && pick(base, "9.9") is none, "default, unknown");
+    expect(j == "{\"default\":\"0.2\",\"toolchains\":[{\"id\":\"0.2\",\"release\":\"0.2.1\",\"packages\":[]},{\"id\":\"0.1\",\"release\":\"0.1.15\",\"packages\":[\"json\"]}]}", j);
+    expect(page.contains("<select class=\"tb mono\" id=\"toolchain\"><option value=\"0.2\">nabi 0.2.1</option><option value=\"0.1\">nabi 0.1.15</option></select>") && page.contains("<meta name=\"nabi-toolchains\" content=\"0.2:0.2.1:,0.1:0.1.15:\">"), "picker and meta");
+    expect(!body_of(page_resp(base, "static/index.html") ?? panic("page")).contains("id=\"toolchain\""), "one toolchain, no picker");
+    let bad = try { _ = try toolchains_of(base, "[{ \"nabic\": \"/x\", \"dep\": \"/d\" }]"); "" } catch e { f"{e}" };
+    expect(bad == "PLAY_TOOLCHAINS: no setting `dep`; write one of nabic, nabi, nabils, mjs, deps, packages, image", bad);
+}
+
+/// /embed is the page an iframe shows: framed by anyone, translated,
+/// and with a share's program when its address names one.
+#[test]
+fn embed_pages() {
+    let cfg = Cfg { addr: "127.0.0.1:0", nabic: "", nabi: "", site: "", mjs: "", wrap: "", work: "", jobs: 1, timeout: 20u64, rate: 30, client_header: "", shares: "", share_rate: 10, share_max: 2, og: "dev", release: "dev" };
+    let e = embed_page(cfg, none, "/embed", Lang::En) ?? panic("embed");
+    let k = embed_page(cfg, "fn main() {}\n-- a.nabi --\n</pre>", "/embed/p/abcdefghij", Lang::Ko) ?? panic("ko embed");
+    expect(e.headers.contains(CSP_EMBED) && !e.headers.contains(CSP) && CSP_EMBED.contains("frame-ancestors *"), "framed by anyone");
+    expect(body_of(e).contains("src=\"/embed.js?v=") && !body_of(e).contains("<!--") && body_of(e).contains("<meta name=\"robots\" content=\"noindex\">"), body_of(e));
+    expect(body_of(k).contains("<html lang=\"ko\"") && body_of(k).contains("<pre id=\"shared\" hidden>\nfn main() {}\n-- a.nabi --\n&lt;/pre&gt;</pre>"), body_of(k));
+    expect(file_resp("static/index.html") is Resp && (file_resp("static/index.html") ?? panic("x")).headers[2] == CSP, "the page keeps its own CSP");
 }

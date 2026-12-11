@@ -12,9 +12,11 @@ import { keymap } from "@codemirror/view";
 import { render } from "preact";
 import { Tip } from "../ui/tip.tsx";
 
-// One of nabic's diagnostics; line 0 when it points nowhere in
-// main.nabi. Columns count characters (code points), from 1.
+// One of nabic's diagnostics; line 0 when it points nowhere in the
+// program's files. Columns count characters (code points), from 1.
 export interface Diag {
+  /** The file it points into; main.nabi when not given. */
+  file?: string;
   kind: string;
   warn: boolean;
   head: string;

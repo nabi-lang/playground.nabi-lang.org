@@ -33,6 +33,7 @@
 <!--web:fonts-->
 <meta name="nabi-ts" content="">
 <meta name="nabi-examples-off" content="">
+<meta name="nabi-toolchains" content="">
 <link rel="stylesheet" href="/nabi.css">
 <link rel="stylesheet" href="/play.css">
 <!--web:icons-->
@@ -45,6 +46,7 @@
 <div class="tools" role="toolbar" aria-label="Playground">
 <button class="btn btn-sm run" type="button" id="run" title="Run (Ctrl+Enter)" aria-keyshortcuts="Control+Enter Meta+Enter"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1v8l7-4z" fill="currentColor"/></svg>Run</button>
 <label class="pick"><span class="sr-only">Example</span><select class="tb" id="example"></select></label>
+<!--play:toolchains-->
 <label class="pick"><span class="sr-only">Optimization level</span><select class="tb mono" id="opt"><option value="0">-O0 · debug</option><option value="2">-O2 · release</option></select></label>
 <button class="btn-2 btn-sm" type="button" id="fmt" title="Lay the code out with nabi fmt">Format</button>
 <button class="btn-2 btn-sm" type="button" id="share">Share</button>
@@ -71,17 +73,18 @@
 <main class="ws" id="content">
 <h1 class="sr-only">Nabi Playground</h1>
 <section class="pane ed-pane" aria-label="Source">
-<div class="ph"><span class="file mono" id="ed-label"><span class="sr-only">Nabi source, </span>main.nabi</span><button class="lk" type="button" id="reset" hidden title="Put the example back as it was (Undo brings your edits back)">Reset example</button></div>
+<div class="ph"><span class="sr-only" id="ed-label"><span class="sr-only">Nabi source, </span><span id="ed-file">main.nabi</span></span><div class="files mono" id="tabs" role="tablist" aria-label="Files"><span class="tab on"><button type="button" role="tab" aria-selected="true">main.nabi</button></span></div><button class="lk" type="button" id="reset" hidden title="Put the example back as it was (Undo brings your edits back)">Reset example</button></div>
 <div class="ed mono" id="editor"></div>
 <p id="ed-help" hidden>Tab indents. Press Escape, then Tab, to leave the editor. Ctrl+Space suggests names, F12 goes to a definition, Ctrl+F finds and replaces, Ctrl+/ comments lines out, F8 goes to the next problem.</p>
 <div class="sb t-small"><span id="pos">Ln 1, Col 1</span><button class="dg" type="button" id="diag" hidden></button></div>
 </section>
 <div class="divider" role="separator" aria-orientation="vertical" aria-label="Resize the panes" aria-valuemin="25" aria-valuemax="75" aria-valuenow="60" tabindex="0"></div>
 <section class="pane out-pane" aria-label="Output">
-<div class="ph"><span class="lbl">Output</span><span class="meta mono" id="status" role="status" aria-live="polite"></span><button class="lk" type="button" id="stdin-btn" aria-expanded="false" aria-controls="stdin-box" title="Text the program reads as its standard input">Input</button><button class="lk" type="button" id="copy-out" disabled>Copy</button><button class="lk" type="button" id="clear">Clear</button></div>
+<div class="ph"><div class="views" id="views" role="tablist" aria-label="Compiler stages"><span class="lbl">Output</span></div><span class="meta mono" id="status" role="status" aria-live="polite"></span><button class="lk" type="button" id="stdin-btn" aria-expanded="false" aria-controls="stdin-box" title="Text the program reads as its standard input">Input</button><button class="lk" type="button" id="copy-out" disabled>Copy</button><button class="lk" type="button" id="clear">Clear</button></div>
 <div class="reveal" id="stdin-box"><div inert><textarea id="stdin" class="stdin mono" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="Standard input" placeholder="What the program reads from stdin"></textarea></div></div>
 <pre class="out mono" id="out" tabindex="0" aria-label="Program output"></pre>
-<p class="note">Compiled to WebAssembly on the server, run in your browser. One file of up to 64 KiB; no files, network or threads; a run stops after 10 s. Your code stays in this browser until you press Share, which stores a copy on the server for a short link.<!--play:packages--></p>
+<pre class="out mono emit" id="emit" tabindex="0" hidden aria-label="Compiler output"></pre>
+<p class="note">Compiled to WebAssembly on the server, run in your browser. Up to 16 files (64 KiB in all; add one with +, load it with <code>mod name;</code>); no file access, network or threads; a run stops after 10 s. Your code stays in this browser until you press Share, which stores a copy on the server for a short link.<!--play:packages--></p>
 </section>
 </main>
 <script type="module" src="/play.js"></script>

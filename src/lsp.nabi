@@ -1,25 +1,26 @@
-// POST /api/lsp: one language-server request on a page's source,
-// answered by a short-lived `nabils` in the sandbox (main.nabi runs it).
-// Here: the request's JSON, the stdio session nabils reads (initialize,
-// didOpen, the request, shutdown, exit) and its answer picked out of what
-// it wrote. Only the JSON these need is read: a flat object in, one
-// framed message's `result` out, passed through as nabils wrote it.
+// POST /api/lsp: one language-server request on a page's files,
+// answered by `nabils` in the sandbox (main.nabi runs it): a short-lived
+// one per request, or one a page keeps for a while (its `session`).
+// Here: the request's JSON, the stdio messages nabils reads (initialize,
+// didOpen, didChange, the request, shutdown, exit) and its answer
+// picked out of what it wrote. Only the JSON these need is read: a flat
+// object in, one framed message's `result` out, passed through as
+// nabils wrote it.
 
 /// The requests a page may make, and their LSP methods.
 pub const REQUESTS: [(str, str); 3] = [("completion", "textDocument/completion"), ("hover", "textDocument/hover"), ("definition", "textDocument/definition")];
 
-/// The buffer's address for nabils: a fixed one, so no job directory
-/// shows in an answer, and one that names no file (nabils checks the
-/// text it was sent). Answers name it `main.nabi`.
-pub const URI: str = "file:///play/main.nabi";
-
-/// What a page asks: its source, a request of REQUESTS, and a 0-based
-/// line and UTF-16 character, as LSP counts them.
+/// What a page asks: its files (files.nabi), a request of REQUESTS in
+/// one of them, and a 0-based line and UTF-16 character, as LSP counts
+/// them; the page's session and the toolchain, "" when it names none.
 pub struct Ask {
     pub code: str;
     pub request: str;
     pub line: i64;
     pub character: i64;
+    pub file: str = "main.nabi";
+    pub session: str = "";
+    pub toolchain: str = "";
 }
 
 /// The method of `request`, or none.
@@ -33,9 +34,12 @@ pub fn method_of(request: str) -> str | none {
 /// `body` as an Ask, or what is wrong with it, said so a client knows
 /// what to send.
 pub fn parse_ask(body: str) -> Ask | str {
-    let want = "send a JSON object {\"code\": str, \"request\": \"completion\" | \"hover\" | \"definition\", \"line\": n, \"character\": n}";
+    let want = "send a JSON object {\"code\": str, \"request\": \"completion\" | \"hover\" | \"definition\", \"line\": n, \"character\": n}, optionally with \"file\", \"session\" and \"toolchain\" strings";
     let code: str | none = none;
     let request = "";
+    let file = "main.nabi";
+    let session = "";
+    let toolchain = "";
     let line = -1i64;
     let character = -1i64;
     let i = skip_ws(body, 0usize);
@@ -47,9 +51,9 @@ pub fn parse_ask(body: str) -> Ask | str {
         i = skip_ws(body, after);
         if i >= body.len() || body.byte(i) != 58u8 { return want; }
         i = skip_ws(body, i + 1);
-        if key == "code" || key == "request" {
+        if key == "code" || key == "request" || key == "file" || key == "session" || key == "toolchain" {
             let (v, end) = read_string(body, i) ?? { return f"`{key}` must be a string; {want}"; };
-            if key == "code" { code = v; } else { request = v; }
+            if key == "code" { code = v; } else if key == "request" { request = v; } else if key == "file" { file = v; } else if key == "session" { session = v; } else { toolchain = v; }
             i = end;
         } else if key == "line" || key == "character" {
             let (n, end) = read_count(body, i) ?? { return f"`{key}` must be a whole number from 0; {want}"; };
@@ -68,30 +72,74 @@ pub fn parse_ask(body: str) -> Ask | str {
     let c = code ?? { return f"no `code`; {want}"; };
     if method_of(request) is none { return f"unknown request `{request}`; {want}"; }
     if line < 0i64 || character < 0i64 { return f"no `line` or `character`; {want}"; }
-    Ask { code: c, request: request, line: line, character: character }
+    if !valid_session(session) { return f"`session` must be 16 to 64 letters, digits or `-`; {want}"; }
+    Ask { code: c, request: request, line: line, character: character, file: file, session: session, toolchain: toolchain }
 }
 
-/// What nabils reads on stdin for `a`: the whole session, ending in
-/// `exit`, so it stops as soon as it has answered.
-pub fn session(a: Ask) -> str {
+/// Whether `s` could name a page's session: "" (none), or 16 to 64 of
+/// `a-z`, `A-Z`, `0-9` and `-`, as a page makes one at random.
+pub fn valid_session(s: str) -> bool {
+    if s.is_empty() { return true; }
+    if s.len() < 16 || s.len() > 64 { return false; }
+    for c in s.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '-') { return false; }
+    }
+    true
+}
+
+/// The address of file `name` in job directory `root`: nabils finds
+/// a module's file beside it there.
+pub fn uri(root: str, name: str) -> str { f"file://{root}/{name}" }
+
+/// `msg` framed as LSP's stdio transport frames it.
+pub fn frame(msg: str) -> str { f"Content-Length: {msg.len()}\r\n\r\n{msg}" }
+
+/// The messages that start a session.
+pub fn start() -> str {
+    frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}") + frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+}
+
+pub fn did_open(u: str, text: str) -> str {
+    frame(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{quote(u)},\"languageId\":\"nabi\",\"version\":1,\"text\":{quote(text)}}}}}}}")
+}
+
+/// The whole of `text` as the file's new content.
+pub fn did_change(u: str, version: i64, text: str) -> str {
+    frame(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":{quote(u)},\"version\":{version}}},\"contentChanges\":[{{\"text\":{quote(text)}}}]}}}}")
+}
+
+pub fn did_close(u: str) -> str {
+    frame(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":{quote(u)}}}}}}}")
+}
+
+/// Request `a` as message `id`, in file `u`.
+pub fn request(id: i64, u: str, a: Ask) -> str {
     let m = method_of(a.request) ?? "";
-    let msgs: List<str> = [
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
-        f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{URI}\",\"languageId\":\"nabi\",\"version\":1,\"text\":{quote(a.code)}}}}}}}",
-        f"{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"{m}\",\"params\":{{\"textDocument\":{{\"uri\":\"{URI}\"}},\"position\":{{\"line\":{a.line},\"character\":{a.character}}}}}}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
-    ];
+    frame(f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{m}\",\"params\":{{\"textDocument\":{{\"uri\":{quote(u)}}},\"position\":{{\"line\":{a.line},\"character\":{a.character}}}}}}}")
+}
+
+/// The messages that end a session: nabils exits once it has answered.
+pub fn stop() -> str {
+    frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}") + frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+}
+
+/// What a short-lived nabils reads on stdin for `a` on `files` in `root`:
+/// the whole session, ending in `exit`, so it stops as soon as it has
+/// answered request 2.
+pub fn session(a: Ask, root: str, files: List<(str, str)>) -> str {
     let out = StrBuf::new();
-    for msg in msgs { out.push_str(f"Content-Length: {msg.len()}\r\n\r\n{msg}"); }
+    out.push_str(start());
+    for (n, t) in files { out.push_str(did_open(uri(root, n), t)); }
+    out.push_str(request(2i64, uri(root, a.file), a));
+    out.push_str(stop());
     out.to_str()
 }
 
-/// The answer to request 2 in nabils' output, as `{"result":..}` with
-/// the buffer named `main.nabi`; `{"result":null}` when it answered
-/// with an error, none when it did not answer at all.
-pub fn answer(out: str) -> str | none {
+/// The answer to request `id` in nabils' output, as `{"result":..}`
+/// with the job directory's addresses as bare file names (`main.nabi`);
+/// `{"result":null}` when it answered with an error, none when it has
+/// not answered (yet).
+pub fn answer(out: str, id: str, root: str) -> str | none {
     let at = 0usize;
     while let k: usize = out[at:].find("Content-Length:") {
         let head = at + k + "Content-Length:".len();
@@ -101,8 +149,8 @@ pub fn answer(out: str) -> str | none {
         if start + n > out.len() { return none; }
         let msg = out[start:start + n];
         at = start + n;
-        if let r: str = reply_to(msg, "2") {
-            return "{\"result\":" + r.replace(f"\"{URI}\"", "\"main.nabi\"") + "}";
+        if let r: str = reply_to(msg, id) {
+            return "{\"result\":" + r.replace(f"\"file://{root}/", "\"") + "}";
         }
     }
     none
@@ -299,6 +347,9 @@ fn asks_parse() {
     expect(ok, "a whole ask");
     let b = parse_ask(" { \"extra\": [1, {\"x\": \"}\"}], \"line\" : 0 , \"character\":0, \"request\":\"definition\", \"code\":\"\" } ");
     expect(b is Ask, "spaces, unknown keys, empty code");
+    let c = parse_ask("{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"file\":\"util.nabi\",\"session\":\"abcdefgh-1234567\",\"toolchain\":\"0.1\"}");
+    expect(if let x: Ask = c { x.file == "util.nabi" && x.session == "abcdefgh-1234567" && x.toolchain == "0.1" } else { false }, "file, session, toolchain");
+    expect(parse_ask("{\"code\":\"x\",\"request\":\"hover\",\"line\":0,\"character\":0,\"session\":\"short\"}") is str, "bad session");
     expect(parse_ask("{\"code\":\"x\",\"request\":\"rename\",\"line\":0,\"character\":0}") is str, "unknown request");
     expect(parse_ask("{\"code\":\"x\",\"request\":\"hover\",\"line\":-1,\"character\":0}") is str, "negative line");
     expect(parse_ask("{\"code\":\"x\",\"request\":\"hover\",\"line\":1.5,\"character\":0}") is str, "fraction");
@@ -309,18 +360,21 @@ fn asks_parse() {
 
 #[test]
 fn sessions_and_answers() {
-    let s = session(Ask { code: "a\"\n", request: "completion", line: 3i64, character: 7i64 });
-    expect(s.contains("\"text\":\"a\\\"\\n\"") && s.contains("\"method\":\"textDocument/completion\"") && s.contains("\"position\":{\"line\":3,\"character\":7}"), s);
+    let s = session(Ask { code: "", request: "completion", line: 3i64, character: 7i64 }, "/j", [("main.nabi", "a\"\n"), ("util.nabi", "b")]);
+    expect(s.contains("\"text\":\"a\\\"\\n\"") && s.contains("\"uri\":\"file:///j/util.nabi\"") && s.contains("\"method\":\"textDocument/completion\"") && s.contains("\"position\":{\"line\":3,\"character\":7}"), s);
     expect(s.starts_with("Content-Length: ") && s.ends_with("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"), "framed");
+    expect(did_change("file:///j/a.nabi", 4i64, "x").contains("\"version\":4},\"contentChanges\":[{\"text\":\"x\"}]"), "change");
     let m1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}";
     let note = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"x\",\"id\":2}}";
-    let m2 = f"{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"uri\":\"{URI}\",\"range\":{{\"start\":{{\"line\":5,\"character\":8}}}}}}}}";
+    let m2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"uri\":\"file:///j/util.nabi\",\"range\":{\"start\":{\"line\":5,\"character\":8}}}}";
     let out = f"Content-Length: {m1.len()}\r\n\r\n{m1}Content-Length: {note.len()}\r\n\r\n{note}Content-Length: {m2.len()}\r\n\r\n{m2}";
-    expect((answer(out) ?? "") == "{\"result\":{\"uri\":\"main.nabi\",\"range\":{\"start\":{\"line\":5,\"character\":8}}}}", answer(out) ?? "none");
+    expect((answer(out, "2", "/j") ?? "") == "{\"result\":{\"uri\":\"util.nabi\",\"range\":{\"start\":{\"line\":5,\"character\":8}}}}", answer(out, "2", "/j") ?? "none");
+    expect(answer(out, "7", "/j") is none && answer(out[:out.len() - 3], "2", "/j") is none, "not yet");
     let err = "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}";
-    expect((answer(f"Content-Length: {err.len()}\r\n\r\n{err}") ?? "") == "{\"result\":null}", "an error is no result");
-    expect(answer(f"Content-Length: {m1.len()}\r\n\r\n{m1}") is none && answer("") is none && answer("Content-Length: 99\r\n\r\n{}") is none, "no answer");
+    expect((answer(f"Content-Length: {err.len()}\r\n\r\n{err}", "2", "/j") ?? "") == "{\"result\":null}", "an error is no result");
+    expect(answer(f"Content-Length: {m1.len()}\r\n\r\n{m1}", "2", "/j") is none && answer("", "2", "/j") is none && answer("Content-Length: 99\r\n\r\n{}", "2", "/j") is none, "no answer");
     expect(quote("\u{1}é") == "\"\\u0001é\"", quote("\u{1}é"));
+    expect(valid_session("") && valid_session("0123456789abcdef") && !valid_session("0123456789abcde") && !valid_session("0123456789abcdef/"), "sessions");
 }
 
 #[cfg(test)]

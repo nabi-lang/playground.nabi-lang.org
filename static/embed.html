@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" class="nb lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nabi Playground</title>
+<meta name="color-scheme" content="light dark">
+<script src="/theme.js"></script>
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Language" content="en">
+<!--web:fonts-->
+<meta name="nabi-ts" content="">
+<meta name="nabi-toolchains" content="">
+<link rel="stylesheet" href="/nabi.css">
+<link rel="stylesheet" href="/play.css">
+<!--web:icons-->
+</head>
+<body class="em">
+<main class="embed" id="content" aria-label="Nabi Playground">
+<div class="ph em-bar" role="toolbar" aria-label="Playground">
+<button class="btn btn-sm run" type="button" id="run" title="Run (Ctrl+Enter)" aria-keyshortcuts="Control+Enter Meta+Enter"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1v8l7-4z" fill="currentColor"/></svg>Run</button>
+<span class="sr-only" id="ed-label"><span class="sr-only">Nabi source, </span><span id="ed-file">main.nabi</span></span>
+<div class="files mono" id="tabs" role="tablist" aria-label="Files"></div>
+<span class="meta mono" id="status" role="status" aria-live="polite"></span>
+<a class="lk" id="open" href="/" target="_blank" rel="noopener">Open in the playground</a>
+</div>
+<div class="ed mono" id="editor"></div>
+<pre class="out mono" id="out" tabindex="0" aria-label="Program output"></pre>
+</main>
+<script type="module" src="/embed.js"></script>
+</body>
+</html>

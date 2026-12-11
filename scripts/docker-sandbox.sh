@@ -1,5 +1,5 @@
 #!/bin/sh
-# One nabic build (or nabi fmt, or one nabils request) of untrusted
+# One nabic build (or nabi fmt, or one nabils session) of untrusted
 # source in a throwaway container, the way play.rust-lang.org runs rustc:
 # PLAY_WRAP=scripts/docker-sandbox.sh.
 #
@@ -9,8 +9,9 @@
 #
 # Only the host tool's name is used; the image's own tool runs (nabils
 # reads its LSP session on stdin, so the container keeps stdin open). The job
-# directory is the only writable mount, there is no network, the root is
-# read-only, and Docker's cgroup caps memory (so the container, not the
+# directory is the only writable mount, at its own path (nabils names the
+# files by it, and the server takes the path out of its answers); there
+# is no network, the root is read-only, and Docker's cgroup caps memory (so the container, not the
 # host, is OOM-killed), CPUs and processes. No IPC namespace, a capped
 # open-file count, CPU time and file size, and a small no-exec /tmp.
 # Killing this script's docker client does not stop the container, so
@@ -55,7 +56,7 @@ exec docker run --rm --name "$name" --init --stop-timeout 1 $stdin \
   --read-only --tmpfs /tmp:size=64m \
   --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" \
-  --env HOME=/job --env TMPDIR=/job \
-  --volume "$job":/job --workdir /job \
+  --env HOME="$job" --env TMPDIR="$job" \
+  --volume "$job":"$job" --workdir "$job" \
   --entrypoint timeout \
   "$image" -s KILL "$((limit + 5))" "$tool" "$@"

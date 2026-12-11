@@ -1,20 +1,26 @@
-// The playground page: the editor (editor/, CodeMirror), the compile
-// request, a worker that runs the module, examples, and share links (a
-// short /p/<id> link the server stores, else the code deflated in the
-// link's #fragment). What the script builds besides the editor (the
-// transcript, the example list, the Run button's face) comes from
-// Preact components in ui/, rendered into the page's own elements.
+// The playground page: the editor (editor/, CodeMirror) with the
+// program's files as tabs, the compile request and a worker that runs
+// the module (core/runner.ts), the toolchain picker, the compiler's
+// stages (POST /api/emit) beside the output, examples, and share links
+// (a short /p/<id> link the server stores, else the program deflated in
+// the link's #fragment). What the script builds besides the editor (the
+// transcript, the tabs, the example list, the Run button's face) comes
+// from Preact components in ui/, rendered into the page's own elements.
 import { render } from "preact";
-import type { VNode } from "preact";
 import { createEditor } from "./editor/view.ts";
 import type { Diag } from "./editor/view.ts";
 import { httpTransport } from "./editor/transport.ts";
 import type { Highlighter } from "./highlight.ts";
 import { Examples } from "./ui/examples.tsx";
-import { Batch, Output } from "./ui/output.tsx";
-import type { Chunk } from "./ui/output.tsx";
 import { RunLabel } from "./ui/run-label.tsx";
+import { Tabs } from "./ui/tabs.tsx";
+import { Views } from "./ui/views.tsx";
 import { BASE, PREFIX, T } from "./ui/text.ts";
+import { MAX_FILES, validName } from "./core/files.ts";
+import { can, pack, setting, unpack } from "./core/link.ts";
+import { createRunner, failure, noAnswer, query } from "./core/runner.ts";
+import { createTranscript } from "./core/transcript.tsx";
+import { TOOLCHAINS, chosen, toolchain } from "./core/toolchains.ts";
 
 // An element the page always has.
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -28,6 +34,10 @@ const pick = $<HTMLSelectElement>("example");
 const opt = $<HTMLSelectElement>("opt");
 const pos = $("pos");
 const diagBtn = $<HTMLButtonElement>("diag");
+// only when the server has more than one toolchain
+const tcPick = document.getElementById("toolchain") as HTMLSelectElement | null;
+// The toolchain a request names: "" for the default (the newest).
+const tc = (): string => chosen(tcPick?.value ?? "");
 
 // Motion (nabi.css): what changes size after the visitor's first touch
 // eases from the old size to the new; before it (load-time state) and
@@ -56,7 +66,7 @@ function resize(el: Resizable, change: () => void): void {
   el.rz = el.animate([from, to], { duration: 200, easing: "cubic-bezier(.2,0,0,1)" });
 }
 
-// The last failed compile's diagnostics that point into main.nabi.
+// The last failed compile's diagnostics that point into the program.
 // Cleared on the next edit (lint.tsx clears the editor's own).
 let diags: Diag[] = [];
 
@@ -69,8 +79,44 @@ const editor = createEditor($("editor"), {
     keep();
   },
   moved: (line, col) => { pos.textContent = T.pos(line, col); },
-  transport: httpTransport(),
+  transport: httpTransport(tc),
+  files: () => drawTabs(),
 });
+
+// The files as tabs above the editor; the label screen readers hear
+// names the one shown.
+const tabs = $("tabs");
+const edFile = $("ed-file");
+// the markup's own stand-ins go; Preact draws these from here on
+tabs.textContent = "";
+function drawTabs(): void {
+  edFile.textContent = editor.current();
+  render(<Tabs names={editor.names()} current={editor.current()} open={(n) => editor.open(n)} add={addFile} remove={removeFile} />, tabs);
+}
+function addFile(): void {
+  if (editor.names().length >= MAX_FILES) { say(T.tooManyFiles(MAX_FILES), "bad"); return; }
+  const raw = prompt(T.newFileAsk, "util.nabi");
+  if (raw === null) return;
+  const n = raw.trim().replace(/^\.\//, "");
+  const name = n && !n.endsWith(".nabi") ? `${n}.nabi` : n;
+  if (!validName(name)) { say(T.badName(raw.trim()), "bad"); return; }
+  if (editor.names().includes(name)) { editor.open(name); say(T.taken(name), "bad"); return; }
+  editor.add(name);
+  editor.focus();
+}
+function removeFile(n: string): void {
+  if (editor.text().includes(`-- ${n} --\n`) && !/^\s*$/.test(fileText(n)) && !confirm(T.removeAsk(n))) return;
+  editor.remove(n);
+}
+// The text of file `n` of the program.
+function fileText(n: string): string {
+  const all = editor.text();
+  const at = all.indexOf(`-- ${n} --\n`);
+  if (at < 0) return "";
+  const rest = all.slice(at + n.length + 7);
+  const next = rest.search(/^-- [a-z_][a-z0-9_/]*\.nabi --$/m);
+  return next < 0 ? rest : rest.slice(0, next);
+}
 // Until the start-up below has put the first code in, typing would be
 // lost under it.
 editor.setReadOnly(true);
@@ -102,17 +148,17 @@ function showDiagCount(): void {
   diagBtn.classList.toggle("w", !errs && warns > 0);
   diagBtn.title = diags.some((d) => d.line) ? T.firstDiag : "";
 }
-// Puts the caret at line:col and scrolls it into view. On stacked
-// panes the editor comes back into view too.
-function goTo(line: number, col: number): void {
-  editor.goTo(line, col);
+// Puts the caret at line:col of `file` and scrolls it into view. On
+// stacked panes the editor comes back into view too.
+function goTo(line: number, col: number, file?: string): void {
+  editor.goTo(line, col, file);
   const pane = editor.view.dom.closest(".ed-pane")!.getBoundingClientRect();
   if (pane.top < 0 || pane.bottom > innerHeight) editor.view.dom.closest(".ed-pane")!.scrollIntoView({ block: "nearest" });
 }
 // The count jumps to the first diagnostic with a place in the source.
 diagBtn.addEventListener("click", () => {
   const d = diags.find((x) => x.line);
-  if (d) goTo(d.line, d.col);
+  if (d) goTo(d.line, d.col, d.file);
 });
 
 // What the editor shows: the visitor's own code ("mine", kept in
@@ -229,50 +275,6 @@ addEventListener("hashchange", () => {
   else if (/^#example=/.test(location.hash)) syncAddress();
 });
 
-// The code in the link: #code= is the deflated source; #src= the plain
-// UTF-8, for browsers without deflate-raw (Chrome < 103, Safari < 16.4,
-// Samsung Internet < 20). Both are base64url.
-
-const LINK_LIMIT = 262144;
-function can(stream: "CompressionStream" | "DecompressionStream"): boolean {
-  try { new globalThis[stream]("deflate-raw"); return true; } catch { return false; }
-}
-const canDeflate = can("CompressionStream");
-// In slices: JavaScriptCore caps a call at 64Ki arguments.
-function b64(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-const unb64 = (s: string): Uint8Array<ArrayBuffer> => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-async function pack(text: string): Promise<string> {
-  if (!canDeflate) return "src=" + b64(new TextEncoder().encode(text));
-  const s = new Blob([text]).stream().pipeThrough(new CompressionStream("deflate-raw"));
-  return "code=" + b64(new Uint8Array(await new Response(s).arrayBuffer()));
-}
-async function unpack(kind: string, data: string): Promise<string> {
-  if (kind === "src") {
-    if (data.length > LINK_LIMIT * 4 / 3 + 4) throw new Error("too large");
-    return new TextDecoder().decode(unb64(data));
-  }
-  // Read the decompressed bytes with a cap, so a crafted link cannot
-  // decompression-bomb the editor. The real source limit is 64 KiB.
-  const r = new Blob([unb64(data)]).stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
-  const parts: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await r.read();
-    if (done) break;
-    total += value.length;
-    if (total > LINK_LIMIT) { await r.cancel(); throw new Error("too large"); }
-    parts.push(value);
-  }
-  const buf = new Uint8Array(total);
-  let at = 0;
-  for (const p of parts) { buf.set(p, at); at += p.length; }
-  return new TextDecoder().decode(buf);
-}
-
 // Safari only lets a click write the clipboard if the write starts in
 // the click itself, so the link goes in as a promise; then writeText;
 // then false, and the caller shows the link to copy by hand.
@@ -310,7 +312,7 @@ async function shortLink(src: string, q: string): Promise<string> {
   return `${location.origin}${PREFIX}/p/${id}${q ? `#${q}` : ""}`;
 }
 shareBtn.addEventListener("click", async () => {
-  const q = opt.value !== "0" ? `opt=${opt.value}` : "";
+  const q = [opt.value !== "0" ? `opt=${opt.value}` : "", tc() ? `toolchain=${tc()}` : ""].filter(Boolean).join("&");
   const src = editor.text();
   const link = shortLink(src, q).catch(() => pack(src).then((frag) => `${location.origin}${BASE}#${frag}${q ? `&${q}` : ""}`));
   const copied = await copyText(link);
@@ -332,86 +334,12 @@ function say(text: string, kind?: string): void {
   status.dataset.kind = kind || "";
 }
 
-// Output is queued and written once a frame, as few nodes as there are
-// colour changes, and capped: a program printing 200,000 lines must not
-// cost a node and a layout per line.
-const MAX_LINES = 10_000;
-const MAX_CHARS = 1 << 20;
+// The output transcript (core/transcript.tsx); Copy once it has text.
 const copyBtn = $<Timed>("copy-out");
-let queue: Chunk[] = [];
-let frame = 0;
-let shown = { lines: 0, chars: 0, cut: false };
-// What #out shows: a batch a flush, or the hint before the first run.
-let batches: VNode[] = [];
-let hint = false;
-const drawOut = (): void => render(<Output batches={batches} hint={hint} />, out);
-
-function put(text: string, cls: string, at?: [number, number]): void {
-  const last = queue[queue.length - 1];
-  if (last && last[1] === cls && cls !== "img" && !at && !last[2]) last[0] += text;
-  else queue.push([text, cls, at]);
-  if (!frame) frame = requestAnimationFrame(flush);
-}
-// `always` is for the run's own notes, which still show after a cut.
-function print(text: string, cls = "", always = false): void {
-  if (!text) return;
-  if (always) { put(text, cls); return; }
-  if (shown.cut) return;
-  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
-    if (++shown.lines === MAX_LINES) { text = text.slice(0, i + 1); shown.cut = true; break; }
-  }
-  shown.chars += text.length;
-  if (shown.chars > MAX_CHARS) {
-    text = text.slice(0, text.length - (shown.chars - MAX_CHARS)) + "\n";
-    shown.cut = true;
-  }
-  put(text, cls);
-  if (shown.cut) put(`\n${T.truncated(shown.lines)}\n`, "warn");
-}
-// A `display(x)` value: its picture (SVG, else PNG), else its text.
-function showRich(b: Record<string, string>): void {
-  if (shown.cut) return;
-  const svg = b["image/svg+xml"];
-  const png = b["image/png"];
-  if (svg) put(`data:image/svg+xml;base64,${b64std(new TextEncoder().encode(svg))}`, "img");
-  else if (png && /^[A-Za-z0-9+/=]+$/.test(png)) put(`data:image/png;base64,${png}`, "img");
-  else if (b["text/plain"]) print(b["text/plain"].replace(/\n*$/, "\n"));
-}
-function b64std(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(s);
-}
-function flush(): void {
-  frame = 0;
-  const atEnd = out.scrollHeight - out.scrollTop - out.clientHeight < 32;
-  batches.push(<Batch chunks={queue} />);
-  queue = [];
-  drawOut();
-  if (atEnd) out.scrollTop = out.scrollHeight;
-  copyBtn.disabled = false;
-}
-function clearOut(): void {
-  cancelAnimationFrame(frame);
-  frame = 0;
-  queue = [];
-  shown = { lines: 0, chars: 0, cut: false };
-  batches = [];
-  hint = false;
-  drawOut();
-}
-// A cargo-style progress line: a right-aligned verb, then the rest.
-function step(verb: string, rest: string): void {
-  print(verb.padStart(12) + " ", "v");
-  print(rest + "\n");
-}
-// `--> main.nabi:L:C` in the output puts the caret there.
-out.addEventListener("click", (ev) => {
-  const b = (ev.target as Element).closest<HTMLElement>(".loc");
-  if (!b) return;
-  const [line, col] = b.dataset.at!.split(":").map(Number) as [number, number];
-  goTo(line, col);
-});
+const transcript = createTranscript(out, () => { copyBtn.disabled = false; }, (file, line, col) => goTo(line, col, file));
+const print = transcript.print;
+const showRich = transcript.rich;
+const clearOut = transcript.clear;
 $("clear").addEventListener("click", () => { clearOut(); copyBtn.disabled = true; say(""); });
 
 copyBtn.addEventListener("click", async () => {
@@ -421,93 +349,13 @@ copyBtn.addEventListener("click", async () => {
   copyBtn.reset = setTimeout(() => label(copyBtn, T.copy), 2000);
 });
 
-// nabic's diagnostics: each `error[..]: msg` / `warning: msg` block, its
-// `--> main.nabi:<line>:<col>`, the caret run under the code, and its
-// `= note:` / `= help:` lines.
-function parseDiags(text: string): Diag[] {
-  const found: Diag[] = [];
-  let d: Diag | null = null;
-  for (const line of text.split("\n")) {
-    let m;
-    // nabic's closing tally (`could not build main (1 error, ..)`) is no
-    // diagnostic of its own
-    if (/^error: could not (build|compile) /.test(line)) {
-      d = null;
-    } else if ((m = line.match(/^(error|warning)(\[\w+\])?: (.*)$/))) {
-      d = { kind: m[1]! + (m[2] || ""), warn: m[1] === "warning", head: m[3]!, notes: [], line: 0, col: 0, len: 1 };
-      found.push(d);
-    } else if (!d) {
-      continue;
-    } else if ((m = line.match(/^\s*--> main\.nabi:(\d+):(\d+)/)) && !d.line) {
-      d.line = +m[1]!;
-      d.col = +m[2]!;
-    } else if ((m = line.match(/^\s*\|\s*(\^+)\s*(.*)$/)) && d.len === 1) {
-      d.len = m[1]!.length;
-      if (m[2]) d.notes.push(["label", m[2]]);
-    } else if ((m = line.match(/^\s*= (note|help): (.*)$/))) {
-      d.notes.push([m[1]!, m[2]!]);
-    }
-  }
-  // A caret label reads as part of the headline, not as a note.
-  for (const x of found) x.notes = x.notes.map(([k, t]): [string, string] => (k === "label" ? ["here", t] : [k, t]));
-  return found;
-}
-
-// Diagnostics in the output, coloured as nabic colours them in a terminal.
+// Diagnostics in the output, and in the editor.
 function showErrors(text: string): void {
-  setDiags(parseDiags(text));
-  for (const line of text.replace(/\n+$/, "").split("\n")) {
-    let m;
-    if ((m = line.match(/^(error|warning)(\[\w+\])?(:.*)$/))) {
-      print(m[1]! + (m[2] || ""), m[1] === "error" ? "e" : "w");
-      print(m[3] + "\n");
-    } else if ((m = line.match(/^(\s*)(-->|=|\d* ?\|)(.*)$/))) {
-      print(m[1]!);
-      print(m[2]!, "g");
-      const loc = m[2] === "-->" && m[3]!.match(/^(\s*)(main\.nabi:(\d+):(\d+))(.*)$/);
-      if (loc) { print(loc[1]!); put(loc[2]!, "loc", [+loc[3]!, +loc[4]!]); print(loc[5] + "\n"); continue; }
-      const caret = m[3]!.match(/^(\s*)(\^+)(.*)$/);
-      if (caret) { print(caret[1]!); print(caret[2]!, diags.some((d) => !d.warn) ? "e" : "w"); print(caret[3] + "\n"); }
-      else print(m[3] + "\n");
-    } else {
-      print(line + "\n");
-    }
-  }
+  setDiags(transcript.errors(text));
 }
 
-
-// One run at a time: `gen` tells a stale await it was stopped or
-// replaced. While a run is in flight the Run button is Stop.
-const LIMIT = 10_000;
-const secs = (ms: number): string => `${(ms / 1000).toFixed(2)} s`;
+// While a run is in flight the Run button is Stop.
 const RUN_TITLE = T.runTitle(/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘Enter" : "Ctrl+Enter");
-let gen = 0;
-let worker: Worker | null = null;
-let aborter: AbortController | null = null;
-let timer: ReturnType<typeof setTimeout> | 0 = 0;
-
-const RETRIES = 3;
-// Seconds to wait before asking a busy server again: its Retry-After
-// (else 5), doubled each time, at most 30.
-function retryAfter(res: Response, tries: number): number {
-  return Math.min(30, (waitOf(res) || 5) * 2 ** tries);
-}
-// A Retry-After in seconds, or 0.
-function waitOf(res: Response): number {
-  const s = parseInt(res.headers.get("Retry-After") ?? "", 10);
-  return s > 0 ? s : 0;
-}
-// What a failed answer tells the reader: a busy server's wait, the
-// server's own text/plain message, else (a proxy's HTML error page when
-// the server is down) a fixed line, never the markup.
-function failure(res: Response, body: string): string {
-  const wait = res.status === 503 ? waitOf(res) : 0;
-  if (wait) return T.busyTryIn(wait);
-  const plain = (res.headers.get("Content-Type") ?? "").startsWith("text/plain");
-  return plain && body.trim() ? body.trim() : T.down;
-}
-// The status for a request that got no answer at all.
-const noAnswer = (): string => navigator.onLine === false ? T.offline : T.noAnswer;
 
 function busy(on: boolean): void {
   if (on && !runBtn.dataset.running) runBtn.style.minWidth = `${runBtn.offsetWidth}px`;
@@ -516,20 +364,6 @@ function busy(on: boolean): void {
   runBtn.title = on ? T.stop : RUN_TITLE;
   if (on) { runBtn.dataset.running = "1"; runBtn.removeAttribute("aria-keyshortcuts"); }
   else { delete runBtn.dataset.running; runBtn.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter"); }
-}
-function finish(): void {
-  gen++;
-  if (worker) { worker.terminate(); worker = null; }
-  if (aborter) { aborter.abort(); aborter = null; }
-  clearTimeout(timer);
-  busy(false);
-}
-function stop(): void {
-  if (!runBtn.dataset.running) return;
-  const compiling = !worker;
-  finish();
-  print(`\n${compiling ? T.stoppedCompiling : T.stopped}\n`, "warn", true);
-  say(T.stopped, "bad");
 }
 
 // Stacked panes: bring the output up so the result (or the errors) is
@@ -545,140 +379,89 @@ function reveal(): void {
   scrollTo({ top: scrollY + top, behavior: still ? "auto" : "smooth" });
 }
 
-// What the runner (run.ts) posts back: a slice of output, then the
-// exit code or the failure.
-interface RunReply {
-  fd?: number;
-  text?: string;
-  rich?: Record<string, string>;
-  code?: number;
-  error?: string;
-  old?: boolean;
-}
-
-// Modules the server has compiled, by level and source: the key it
-// answered in X-Nabi-Module (or a /p/<id> page named). A known one is
-// fetched by GET /api/wasm/<key>, which the browser and the CDN keep,
-// instead of a compile request.
-const modules = new Map<string, string>();
-const moduleOf = (o: string, src: string): string => `${o}\n${src}`;
-// The module at `key` when the server still has it, else null.
-async function knownModule(key: string, signal: AbortSignal): Promise<ArrayBuffer | null> {
-  try {
-    const res = await fetch(`/api/wasm/${key}`, { signal });
-    return res.ok && res.headers.get("Content-Type") === "application/wasm" ? await res.arrayBuffer() : null;
-  } catch {
-    return null;
-  }
-}
-
-async function run(auto = false): Promise<void> {
-  finish();
-  const me = gen;
-  clearOut();
-  setDiags([]);
-  busy(true);
-  say(T.compiling);
-  step("Compiling", `main.nabi (wasm32, -O${opt.value})`);
-  if (!auto) reveal();
-  const src = editor.text();
-  let t0 = performance.now();
-  const key = modules.get(moduleOf(opt.value, src));
-  if (key) {
-    aborter = new AbortController();
-    const wasm = await knownModule(key, aborter.signal);
-    if (me !== gen) return;
-    aborter = null;
-    if (wasm) { start(me, wasm, true, performance.now() - t0); return; }
-    modules.delete(moduleOf(opt.value, src));
-  }
-  let res: Response, body: ArrayBuffer | string;
-  // A busy server (503) is asked again after its Retry-After, doubling,
-  // up to RETRIES times; Stop ends the wait.
-  for (let tries = 0; ; tries++) {
-    aborter = new AbortController();
-    try {
-      res = await fetch(`/api/compile?opt=${opt.value}`, { method: "POST", body: src, headers: { "Content-Type": "text/plain; charset=utf-8" }, signal: aborter.signal });
-      body = res.ok && !res.headers.has("X-Nabi-Diagnostics") ? await res.arrayBuffer() : await res.text();
-    } catch {
-      if (me !== gen) return;
-      finish();
-      say(noAnswer(), "bad");
-      print(`${T.down}\n`, "err");
-      return;
-    }
-    if (me !== gen) return;
-    if (res.status !== 503 || tries === RETRIES) break;
-    const wait = retryAfter(res, tries);
-    if (tries === 0) print(`${T.busyNote(wait)}\n`, "warn");
-    for (let s = wait; s > 0; s--) {
-      say(T.busy(s), "bad");
-      await new Promise((ok) => setTimeout(ok, 1000));
-      if (me !== gen) return;
-    }
-    say(T.compiling);
-    t0 = performance.now();
-  }
-  aborter = null;
-  const cached = res.headers.get("X-Nabi-Cache") === "hit";
-  const took = performance.now() - t0;
-  const made = res.headers.get("X-Nabi-Module");
-  if (made && /^[0-9a-f]{64}$/.test(made)) modules.set(moduleOf(opt.value, src), made);
-  if (!res.ok) {
-    finish();
-    say(`HTTP ${res.status}`, "bad");
-    print(`${failure(res, body as string)}\n`, "err");
-    return;
-  }
-  if (typeof body === "string") {
-    finish();
-    showErrors(body);
+const runner = createRunner({
+  print,
+  rich: showRich,
+  say,
+  busy,
+  errors(text) {
+    showErrors(text);
     const n = diags.filter((d) => !d.warn).length;
     say(n ? T.errors(n) : T.failed, "bad");
-    return;
-  }
-  start(me, body, cached, took);
-}
+  },
+  stdin: () => stdinEd.value,
+});
 
-// Runs the module: the rest of a run once it is here.
-function start(me: number, body: ArrayBuffer, cached: boolean, took: number): void {
-  if (me !== gen) return;
-  step("Finished", cached ? "cached build" : `in ${secs(took)}`);
-  step("Running", "main.wasm");
-  print("\n");
-  say(T.running);
-  const t1 = performance.now();
-  worker = new Worker("/run.js", { type: "module" });
-  timer = setTimeout(() => {
-    finish();
-    print(`\n${T.stoppedAfter(LIMIT / 1000)}\n`, "warn", true);
-    say(T.stoppedLimit(LIMIT / 1000), "bad");
-  }, LIMIT);
-  worker.onmessage = ({ data }: MessageEvent<RunReply>) => {
-    if (data.text !== undefined) { print(data.text, data.fd === 2 ? "err" : ""); return; }
-    if (data.rich) { showRich(data.rich); return; }
-    finish();
-    const ms = performance.now() - t1;
-    if (data.old) { print(`${T.tooOld}\n`, "err", true); say(T.cannotRun, "bad"); return; }
-    if (data.error) { print(`\n${data.error}\n`, "err", true); say(T.crashed, "bad"); return; }
-    if (data.code !== 0) print(`\n${T.exitCode(data.code ?? 0)}\n`, "warn", true);
-    say(T.exit(data.code ?? 0, secs(ms)), data.code === 0 ? "" : "bad");
-  };
-  // A worker that never starts (no module workers: Firefox < 114) would
-  // otherwise sit silent until the time limit.
-  worker.onerror = (ev) => {
-    ev.preventDefault();
-    finish();
-    print(`\n${T.runnerFailed}${ev.message ? `: ${ev.message}` : ""}\n`, "err", true);
-    say(T.crashed, "bad");
-  };
-  worker.postMessage({ wasm: body, lines: MAX_LINES, chars: MAX_CHARS, stdin: stdinEd.value }, [body]);
+async function run(auto = false): Promise<void> {
+  showView("out");
+  clearOut();
+  setDiags([]);
+  if (!auto) reveal();
+  await runner.run(editor.text(), opt.value, toolchain(tc()), tc());
 }
-runBtn.addEventListener("click", () => { if (runBtn.dataset.running) stop(); else run(); });
+runBtn.addEventListener("click", () => { if (runner.running()) runner.stop(); else void run(); });
 document.addEventListener("keydown", (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && !editor.view.dom.contains(ev.target as Node | null)) { ev.preventDefault(); run(); }
 });
 busy(false);
+
+// The output pane shows the program's output, or a stage of the
+// compiler (POST /api/emit) for the program as it is now. A stage's
+// text is kept by program, level and toolchain, so going back to it
+// asks nothing again.
+const views = $("views");
+views.textContent = "";
+const emitOut = $<HTMLPreElement>("emit");
+const stdinBtnEl = $<HTMLButtonElement>("stdin-btn");
+let view_ = "out";
+let emitGen = 0;
+const emitted = new Map<string, string>();
+function showView(v: string): void {
+  view_ = v;
+  render(<Views current={v} pick={pickView} />, views);
+  out.hidden = v !== "out";
+  emitOut.hidden = v === "out";
+  stdinBtnEl.hidden = v !== "out";
+}
+function pickView(v: string): void {
+  showView(v);
+  if (v !== "out") void showEmit(v);
+}
+async function showEmit(kind: string): Promise<void> {
+  const me = ++emitGen;
+  const src = editor.text();
+  const key = `${kind}\n${opt.value}\n${tc()}\n${src}`;
+  const known = emitted.get(key);
+  if (known !== undefined) { emitOut.textContent = known || T.emitEmpty; return; }
+  emitOut.textContent = "";
+  say(T.emitting);
+  let res: Response, body: string;
+  try {
+    res = await fetch(`/api/emit?kind=${kind}&${query(opt.value, tc())}`, { method: "POST", body: src, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    body = await res.text();
+  } catch {
+    if (me === emitGen) say(noAnswer(), "bad");
+    return;
+  }
+  if (me !== emitGen || view_ !== kind) return;
+  if (!res.ok) { say(failure(res, body), "bad"); emitOut.textContent = failure(res, body); return; }
+  if (res.headers.has("X-Nabi-Diagnostics")) {
+    // what stops a build stops a stage: the errors show as a run's would
+    showView("out");
+    clearOut();
+    showErrors(body);
+    say(T.errors(Math.max(1, diags.filter((d) => !d.warn).length)), "bad");
+    return;
+  }
+  emitted.set(key, body);
+  if (emitted.size > 24) emitted.delete(emitted.keys().next().value!);
+  say("");
+  emitOut.textContent = body || T.emitEmpty;
+  emitOut.scrollTop = 0;
+}
+showView("out");
+// A stage shown is for the level and toolchain picked.
+for (const el of [opt, tcPick]) el?.addEventListener("change", () => { if (view_ !== "out") void showEmit(view_); });
 
 // Format: nabi fmt on the server, through the same sandbox as a build.
 // The new text goes in as one edit, so Undo brings the old back.
@@ -689,7 +472,7 @@ fmtBtn.addEventListener("click", async () => {
   fmtBtn.disabled = true;
   let res: Response, body: string;
   try {
-    res = await fetch("/api/fmt", { method: "POST", body: src, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    res = await fetch(`/api/fmt?${query(opt.value, tc())}`, { method: "POST", body: src, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     body = await res.text();
   } catch {
     say(noAnswer(), "bad");
@@ -700,7 +483,8 @@ fmtBtn.addEventListener("click", async () => {
   if (editor.text() !== src) return;
   if (!res.ok) { say(failure(res, body), "bad"); return; }
   if (res.headers.has("X-Nabi-Diagnostics")) {
-    finish();
+    runner.stop();
+    showView("out");
     clearOut();
     showErrors(body);
     say(T.cannotFormat, "bad");
@@ -725,6 +509,10 @@ function optLabels(): void {
   const [o0, o2] = opt.options;
   o0!.text = narrow.matches ? "-O0" : T.optDebug;
   o2!.text = narrow.matches ? "-O2" : T.optRelease;
+  for (const o of tcPick?.options ?? []) {
+    const t = TOOLCHAINS.find((x) => x.id === o.value);
+    if (t) o.text = narrow.matches ? t.release : `nabi ${t.release}`;
+  }
 }
 narrow.addEventListener("change", optLabels);
 optLabels();
@@ -776,8 +564,10 @@ document.querySelector(".skip")!.addEventListener("click", (ev) => { ev.preventD
   try { await startUp(); } finally { editor.setReadOnly(false); }
 })();
 async function startUp(): Promise<void> {
-  const om = location.hash.match(/[#&]opt=([02])/);
-  if (om) opt.value = om[1]!;
+  const om = setting(location.hash, "opt");
+  if (om === "0" || om === "2") opt.value = om;
+  const tm = setting(location.hash, "toolchain");
+  if (tcPick && TOOLCHAINS.some((t) => t.id === tm)) tcPick.value = tm;
   const was = store.get("play.view");
   mine = store.get("play.mine") ?? store.get("play.code") ?? "";
   store.del("play.code");
@@ -795,7 +585,7 @@ async function startUp(): Promise<void> {
     // the modules the server already has for it
     for (const o of ["0", "2"]) {
       const k = pre.dataset[`wasm${o}`];
-      if (k && /^[0-9a-f]{64}$/.test(k)) modules.set(moduleOf(o, text ?? ""), k);
+      if (k && /^[0-9a-f]{64}$/.test(k)) runner.remember(o, "", text ?? "", k);
     }
   }
   else if (m) {
@@ -819,7 +609,7 @@ async function startUp(): Promise<void> {
   // An example shows what it prints straight away; the visitor's own
   // code and a link's wait for Run.
   if (pick.value !== "mine" && pick.value !== "link") run(true);
-  else if (!out.childNodes.length) { hint = true; drawOut(); }
+  else if (!out.childNodes.length) transcript.hint();
 }
 
 // A draggable divider resizes the editor vs the output (desktop only).
