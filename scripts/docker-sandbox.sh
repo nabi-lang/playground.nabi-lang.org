@@ -46,6 +46,9 @@ shift   # the image carries its own toolchain
 limit=${PLAY_LIMIT:-20}
 cpus=${PLAY_CPUS:-2}
 
+# one malloc arena grown 16 MiB at a time, as the production sandbox
+# (infra sandboxd) sets it: nabic before 0.2.1 grows a page per
+# mprotect(2) on each worker thread, slow under gVisor
 exec docker run --rm --name "$name" --init --stop-timeout 1 $stdin \
   --network none \
   --ipc none \
@@ -57,6 +60,7 @@ exec docker run --rm --name "$name" --init --stop-timeout 1 $stdin \
   --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" \
   --env HOME="$job" --env TMPDIR="$job" \
+  --env GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.top_pad=16777216 \
   --volume "$job":"$job" --workdir "$job" \
   --entrypoint timeout \
   "$image" -s KILL "$((limit + 5))" "$tool" "$@"
