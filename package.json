@@ -2,10 +2,11 @@
   "name": "playground.nabi-lang.org",
   "private": true,
   "type": "module",
-  "description": "TypeScript and TSX for the page scripts: npm run build bundles the .js the site builds in, npm run check type-checks",
+  "description": "TypeScript and TSX for the page scripts: npm run build bundles the .js the site builds in, npm run check type-checks, npm test runs static/core/*.test.ts",
   "scripts": {
     "build": "node --no-warnings web/tools/build.ts web/js static",
-    "check": "tsc -p ."
+    "check": "tsc -p .",
+    "test": "node --test static/core/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

@@ -9,7 +9,7 @@
 import { render } from "preact";
 import { createEditor } from "./editor/view.ts";
 import type { Diag } from "./editor/view.ts";
-import { httpTransport } from "./editor/transport.ts";
+import { workerTransport } from "./editor/transport.ts";
 import type { Highlighter } from "./highlight.ts";
 import { Examples } from "./ui/examples.tsx";
 import { RunLabel } from "./ui/run-label.tsx";
@@ -66,20 +66,25 @@ function resize(el: Resizable, change: () => void): void {
   el.rz = el.animate([from, to], { duration: 200, easing: "cubic-bezier(.2,0,0,1)" });
 }
 
-// The last failed compile's diagnostics that point into the program.
-// Cleared on the next edit (lint.tsx clears the editor's own).
+// The diagnostics that point into the program: the last failed
+// compile's, cleared on the next edit (lint.tsx clears the editor's
+// own), or the language server's, as it checks after edits.
 let diags: Diag[] = [];
+// nabils in a worker (editor/transport.ts), started once the page has
+// loaded.
+const transport = workerTransport(() => toolchain(tc()));
 
 const editor = createEditor($("editor"), {
   labelledBy: "ed-label",
   describedBy: "ed-help diag",
   run: () => { void run(); },
   changed: () => {
-    if (diags.length) { diags = []; showDiagCount(); }
+    if (diags.length && !transport.live()) { diags = []; showDiagCount(); }
     keep();
   },
   moved: (line, col) => { pos.textContent = T.pos(line, col); },
-  transport: httpTransport(tc),
+  transport,
+  diagnosed: (list) => { diags = list; showDiagCount(); },
   files: () => drawTabs(),
 });
 
@@ -128,6 +133,8 @@ addEventListener("load", () => {
     .then(() => globalThis.nabiHighlight)
     .then((h) => { if (h) editor.setHighlighter(h); })
     .catch(() => {});
+  transport.wake();
+  transport.sync(editor.text());
 });
 
 function setDiags(list: Diag[]): void {
@@ -462,6 +469,8 @@ async function showEmit(kind: string): Promise<void> {
 showView("out");
 // A stage shown is for the level and toolchain picked.
 for (const el of [opt, tcPick]) el?.addEventListener("change", () => { if (view_ !== "out") void showEmit(view_); });
+// another toolchain, another language server
+tcPick?.addEventListener("change", () => transport.sync(editor.text()));
 
 // Format: nabi fmt on the server, through the same sandbox as a build.
 // The new text goes in as one edit, so Undo brings the old back.

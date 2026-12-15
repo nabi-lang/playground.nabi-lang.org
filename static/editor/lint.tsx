@@ -1,8 +1,9 @@
-// nabic's diagnostics in the editor: CodeMirror lint diagnostics (the
-// wavy underline, the tooltip, the panel Ctrl/⌘+Shift+M opens and F8
-// steps through, both read by screen readers) and the line numbers of
-// the lines they are on. A new compile replaces them, an edit clears
-// them.
+// nabic's diagnostics in the editor, a compile's or the language
+// server's as the visitor types: CodeMirror lint diagnostics (the wavy
+// underline, the tooltip, the panel Ctrl/⌘+Shift+M opens and F8 steps
+// through, both read by screen readers) and the line numbers of the
+// lines they are on. New ones replace them; an edit clears them unless
+// the language server will send new ones.
 import { EditorState, RangeSet, StateField } from "@codemirror/state";
 import type { Extension, Text } from "@codemirror/state";
 import { GutterMarker, gutterLineClass } from "@codemirror/view";
@@ -80,13 +81,18 @@ const marked = StateField.define<RangeSet<GutterMarker>>({
   provide: (f) => gutterLineClass.from(f),
 });
 
-/** The diagnostics' place in the editor's state. */
-export const diagnostics: Extension = [
-  marked,
-  keymap.of(lintKeymap),
-  // An edit clears them, as the program they were about is gone.
-  EditorState.transactionExtender.of((tr) => (tr.docChanged && tr.startState.field(marked).size ? { effects: setDiagnostics(tr.startState, []).effects } : null)),
-];
+/**
+ * The diagnostics' place in the editor's state. While `kept()`, an edit
+ * moves them with the text, and the language server's next ones replace
+ * them; else it clears them, as the program they were about is gone.
+ */
+export function diagnostics(kept: () => boolean): Extension {
+  return [
+    marked,
+    keymap.of(lintKeymap),
+    EditorState.transactionExtender.of((tr) => (tr.docChanged && !kept() && tr.startState.field(marked).size ? { effects: setDiagnostics(tr.startState, []).effects } : null)),
+  ];
+}
 
 /** A transaction that shows `diags` (in place of any shown). */
 export function show(state: EditorState, diags: Diag[]): ReturnType<typeof setDiagnostics> {

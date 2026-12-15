@@ -6,12 +6,14 @@
 //   /embed#code=<deflated>     the program in the link (or #src=)
 //   /embed#example=<name>      one of static/examples/
 //
-// and `&opt=2`, `&toolchain=0.1` and `&run=1` (run at once) may follow
-// in the fragment. "Open in the playground" takes the program, as it is
-// now, to the whole page in a new tab.
+// and `&opt=2`, `&toolchain=0.2.1` and `&run=1` (run at once) may
+// follow in the fragment. "Open in the playground" takes the program, as
+// it is now, to the whole page in a new tab. The language server starts
+// when the editor is first focused, so a page with many embeds loads
+// none until one is used.
 import { render } from "preact";
 import { createEditor } from "./editor/view.ts";
-import { httpTransport } from "./editor/transport.ts";
+import { workerTransport } from "./editor/transport.ts";
 import type { Highlighter } from "./highlight.ts";
 import { RunLabel } from "./ui/run-label.tsx";
 import { Tabs } from "./ui/tabs.tsx";
@@ -39,13 +41,14 @@ const say = (text: string, kind?: string): void => {
   status.dataset.kind = kind || "";
 };
 
+const transport = workerTransport(() => toolchain(tc));
 const editor = createEditor($("editor"), {
   labelledBy: "ed-label",
   describedBy: "",
   run: () => { void run(); },
   changed: () => { link(); },
   moved: () => {},
-  transport: httpTransport(() => tc),
+  transport,
   files: () => {
     edFile.textContent = editor.current();
     // one file: no tabs, the editor has the room
@@ -54,6 +57,7 @@ const editor = createEditor($("editor"), {
   },
 });
 editor.setReadOnly(true);
+editor.view.contentDOM.addEventListener("focus", () => { transport.wake(); transport.sync(editor.text()); }, { once: true });
 addEventListener("load", () => {
   import("/highlight.js")
     .then(() => globalThis.nabiHighlight)
