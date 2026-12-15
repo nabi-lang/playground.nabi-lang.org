@@ -1,16 +1,14 @@
-// How the editor reaches nabils. Today it is the server's POST /api/lsp,
-// which keeps one nabils for this page while it asks (its session, in
-// the build sandbox); a wasm nabils in a Worker can take its place later
-// behind the same Transport, and nothing in lsp.ts changes.
+// How the editor reaches nabils: the language server built for wasm,
+// run in a Worker on the page (nabils.ts), one for the toolchain picked.
+// Nothing goes to the server but the requests for nabils.mjs,
+// nabils.wasm and the sources of the packages the program names, all
+// static files.
+import type { Diagnostic, Position, Request } from "../core/ls.ts";
+import type { LsReply, LsRequest } from "../nabils.ts";
+import { split } from "../core/files.ts";
+import type { Toolchain } from "../core/toolchains.ts";
 
-/** What the editor asks nabils. */
-export type Request = "completion" | "hover" | "definition";
-
-/** An LSP position: 0-based line, UTF-16 character. */
-export interface Position {
-  line: number;
-  character: number;
-}
+export type { Diagnostic, Position, Request };
 
 export interface Transport {
   /**
@@ -19,65 +17,114 @@ export interface Transport {
    * time: the editor carries on without.
    */
   ask(request: Request, code: string, file: string, at: Position, signal: AbortSignal): Promise<unknown>;
+  /** The program is now `code`: nabils checks it once edits settle. */
+  sync(code: string): void;
+  /** Lets the server start: until then nothing is asked or checked. */
+  wake(): void;
+  /** Whether a server runs (or is starting) for the page. */
+  live(): boolean;
+  /** Where nabils' diagnostics for a file go; file "" clears them all. */
+  diagnostics: ((file: string, list: Diagnostic[]) => void) | null;
 }
 
-// The page's session: one random id for its life, so the server keeps
-// one nabils for it instead of starting one a request.
-function sessionId(): string {
-  const b = new Uint8Array(16);
-  crypto.getRandomValues(b);
-  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-}
-
-// The most a request waits for its answer, in ms.
+// The most a request waits for its answer, in ms; one sent before the
+// server is up, which waits for nabils.wasm to load, waits longer.
 const TIMEOUT = 3000;
-// After this many slow answers in a row, a pause.
-const SLOW_RUN = 3;
-// How long a pause lasts when the server says nothing of it, in ms.
-const PAUSE = 60_000;
+const FIRST = 30_000;
+// A server that crashed is started again at most this many times.
+const RESTARTS = 3;
 
 /**
- * The server's /api/lsp, for the toolchain `toolchain()` names ("" for
- * the default). A missing endpoint (an older server, a static copy of
- * the page) turns it off for the page's life; a busy or rate limited
- * one, or answers that keep timing out, pause it a while.
+ * nabils in a Worker for the toolchain `toolchain()` gives, started on
+ * wake(); a new one when the toolchain changes. A toolchain without
+ * the server (no `ls` in its meta) has none, and the editor goes
+ * without.
  */
-export function httpTransport(toolchain: () => string = () => "", url = "/api/lsp"): Transport {
-  let pausedUntil = 0;
-  let slow = 0;
-  const session = sessionId();
-  return {
-    async ask(request, code, file, at, signal): Promise<unknown> {
-      if (Date.now() < pausedUntil || signal.aborted) return null;
-      const ctl = new AbortController();
-      const stop = (): void => ctl.abort();
-      signal.addEventListener("abort", stop, { once: true });
-      let late = false;
-      const timer = setTimeout(() => { late = true; ctl.abort(); }, TIMEOUT);
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          body: JSON.stringify({ code, file, request, line: at.line, character: at.character, session, toolchain: toolchain() }),
-          headers: { "Content-Type": "application/json" },
-          signal: ctl.signal,
-        });
-        slow = 0;
-        if (res.status === 404 || res.status === 405 || res.status === 501) { pausedUntil = Infinity; return null; }
-        if (res.status === 429 || res.status === 503) {
-          const s = parseInt(res.headers.get("Retry-After") ?? "", 10);
-          pausedUntil = Date.now() + (s > 0 ? s * 1000 : PAUSE / 2);
-          return null;
-        }
-        if (!res.ok || !(res.headers.get("Content-Type") ?? "").startsWith("application/json")) return null;
-        const body = (await res.json()) as { result?: unknown } | null;
-        return body?.result ?? null;
-      } catch {
-        if (late && ++slow >= SLOW_RUN) { slow = 0; pausedUntil = Date.now() + PAUSE; }
-        return null;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", stop);
+export function workerTransport(toolchain: () => Toolchain): Transport {
+  let worker: Worker | null = null;
+  let tcId = "";
+  let ready = false;
+  let woken = false;
+  let restarts = 0;
+  let seq = 0;
+  const waiting = new Map<number, (v: unknown) => void>();
+  let last = "";
+
+  function stop(): void {
+    worker?.terminate();
+    worker = null;
+    ready = false;
+    for (const done of [...waiting.values()]) done(null);
+    waiting.clear();
+  }
+
+  // The worker for the toolchain picked now, started when there is none.
+  function current(): Worker | null {
+    const tc = toolchain();
+    if (worker && tc.id !== tcId) {
+      stop();
+      restarts = 0;
+      t.diagnostics?.("", []);
+    }
+    if (worker || !woken || !tc.ls || restarts > RESTARTS) return worker;
+    tcId = tc.id;
+    const w = new Worker("/nabils.js", { type: "module" });
+    w.onmessage = ({ data }: MessageEvent<LsReply>) => {
+      if (w !== worker) return;
+      if ("ready" in data) { ready = true; return; }
+      if ("dead" in data) {
+        stop();
+        restarts++;
+        t.diagnostics?.("", []);
+        return;
       }
+      if ("id" in data) { waiting.get(data.id)?.(data.result); return; }
+      t.diagnostics?.(data.file, data.diagnostics);
+    };
+    // no module workers (Firefox < 114), or the script failed to load
+    w.onerror = (ev) => {
+      ev.preventDefault();
+      if (w !== worker) return;
+      stop();
+      restarts = RESTARTS + 1;
+    };
+    w.postMessage({ start: { mjs: tc.ls.mjs, wasm: tc.ls.wasm, packages: tc.packages, base: tc.ls.packages } } satisfies LsRequest);
+    worker = w;
+    if (last) w.postMessage({ sync: split(last) } satisfies LsRequest);
+    return w;
+  }
+
+  const t: Transport = {
+    diagnostics: null,
+    ask(request, code, file, at, signal): Promise<unknown> {
+      const w = current();
+      if (!w || signal.aborted) return Promise.resolve(null);
+      last = code;
+      const id = ++seq;
+      return new Promise((resolve) => {
+        const done = (v: unknown): void => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", abort);
+          waiting.delete(id);
+          resolve(v);
+        };
+        const abort = (): void => done(null);
+        const timer = setTimeout(abort, ready ? TIMEOUT : FIRST);
+        signal.addEventListener("abort", abort, { once: true });
+        waiting.set(id, done);
+        w.postMessage({ ask: { id, request, file, at, files: split(code) } } satisfies LsRequest);
+      });
     },
+    sync(code): void {
+      if (code === last && worker) return;
+      last = code;
+      current()?.postMessage({ sync: split(code) } satisfies LsRequest);
+    },
+    wake(): void {
+      woken = true;
+      current();
+    },
+    live: () => worker !== null,
   };
+  return t;
 }

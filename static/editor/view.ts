@@ -1,6 +1,7 @@
 // The playground's editor: CodeMirror 6 with Nabi's highlighting,
 // folding and indentation (syntax.ts), nabic's diagnostics (lint.tsx)
-// and nabils' completion, hover and definitions (lsp.ts). A program may
+// and nabils' diagnostics as the visitor types, completion, hover and
+// definitions (lsp.ts, transport.ts). A program may
 // have several files (core/files.ts): each keeps its own state (text,
 // undo history, caret, diagnostics) and one view shows the open one.
 // play.tsx and embed.tsx drive it through the Editor below.
@@ -17,6 +18,7 @@ import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/sea
 import { closeBrackets, closeBracketsKeymap, completionKeymap } from "@codemirror/autocomplete";
 import type { Highlighter } from "../highlight.ts";
 import { diagnostics, show as showDiags, at } from "./lint.tsx";
+import { fromLsp } from "../core/diags.ts";
 import type { Diag } from "./lint.tsx";
 import { folding, highlighting, indentation, repaint } from "./syntax.ts";
 import { language } from "./lsp.ts";
@@ -40,6 +42,8 @@ export interface Options {
   moved: (line: number, col: number) => void;
   /** nabils; none, and the editor has no completion, hover or definitions. */
   transport?: Transport;
+  /** nabils' diagnostics for the whole program, after each check. */
+  diagnosed?: (diags: Diag[]) => void;
   /** After a file is opened, added or removed, or a program loaded. */
   files?: () => void;
 }
@@ -106,7 +110,7 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
     indentation,
     folding,
     highlighting(() => highlighter, () => { highlighter = null; }),
-    diagnostics,
+    diagnostics(() => o.transport?.live() ?? false),
     Prec.highest(keymap.of([{ key: "Mod-Enter", run: () => { o.run(); return true; } }])),
     keymap.of([
       ...closeBracketsKeymap,
@@ -128,7 +132,7 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
       translate: "no",
     }),
     EditorView.updateListener.of((u) => {
-      if (u.docChanged) o.changed();
+      if (u.docChanged) { o.changed(); synced(); }
       if (u.docChanged || u.selectionSet) {
         const c = caretOf(u.state);
         o.moved(c.line, c.col);
@@ -158,6 +162,34 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
     },
   };
   if (o.transport) extensions.push(language(o.transport, ctx));
+  // The program goes to nabils a moment after the typing stops; its
+  // diagnostics come back a file at a time.
+  let syncTimer: ReturnType<typeof setTimeout> | undefined;
+  function synced(): void {
+    if (!o.transport) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => o.transport!.sync(api.text()), 150);
+  }
+  const live = new Map<string, Diag[]>();
+  // Shows `diags` in file `n`, shown or not.
+  function put(n: string, diags: Diag[]): void {
+    if (n === shown) view.dispatch(showDiags(view.state, diags));
+    else states.set(n, states.get(n)!.update(showDiags(states.get(n)!, diags)).state);
+  }
+  if (o.transport) {
+    o.transport.diagnostics = (file, list) => {
+      if (file === "") {
+        // the server is gone: so is what it said
+        for (const n of live.keys()) if (order.includes(n)) put(n, []);
+        live.clear();
+      } else if (order.includes(file)) {
+        const mine = list.map((d) => fromLsp(stateOf(file).doc, file, d));
+        live.set(file, mine);
+        put(file, mine);
+      }
+      o.diagnosed?.([...live.values()].flat());
+    };
+  }
   const state = (doc: string): EditorState => EditorState.create({ doc, extensions: [extensions, readOnly.of(EditorState.readOnly.of(locked))] });
   const view = new EditorView({ state: state(""), parent });
   const stateOf = (n: string): EditorState => (n === shown ? view.state : states.get(n)!);
@@ -188,8 +220,10 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
       for (const [n, t] of files.slice(1)) states.set(n, state(t));
       view.setState(state(files[0]![1]));
       view.scrollDOM.scrollTop = view.scrollDOM.scrollLeft = 0;
+      live.clear();
       moved();
       o.files?.();
+      synced();
     },
     replace(text) {
       const files = split(text);
@@ -200,6 +234,7 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
         if (n !== shown) {
           const st = states.get(n)!;
           states.set(n, st.update({ changes: { from: 0, to: st.doc.length, insert: t }, userEvent: "input.replace" }).state);
+          synced();
           continue;
         }
         const { line, col } = caretOf(view.state);
@@ -225,25 +260,21 @@ export function createEditor(parent: HTMLElement, o: Options): Editor {
       states.set(n, state(""));
       show(n);
       o.changed();
+      synced();
     },
     remove(n) {
       if (n === MAIN || !order.includes(n)) return;
       if (n === shown) show(MAIN);
       order = order.filter((x) => x !== n);
       states.delete(n);
+      live.delete(n);
       o.files?.();
       o.changed();
+      synced();
     },
     caret: () => caretOf(view.state),
     setDiagnostics(diags) {
-      for (const n of order) {
-        const mine = diags.filter((d) => (d.file ?? MAIN) === n);
-        if (n === shown) view.dispatch(showDiags(view.state, mine));
-        else {
-          const st = states.get(n)!;
-          states.set(n, st.update(showDiags(st, mine)).state);
-        }
-      }
+      for (const n of order) put(n, diags.filter((d) => (d.file ?? MAIN) === n));
     },
     setHighlighter(h) {
       highlighter = h;

@@ -1,0 +1,208 @@
+// The sources of the official packages a toolchain carries, for the
+// language server that runs in the page (static/nabils.ts): one JSON
+// bundle a package, its `src/**.nabi` files and what it imports.
+//
+// A toolchain's packages are lib/nabi/packages: `index`, one
+// `Package { name: .., version: .., deps: [..], archive: "<sha256>", .. }`
+// a line, and `src/<sha256>/`, each package's tree. Nothing here runs
+// or compiles a package: its files are read and sent as text.
+
+use std::fs;
+
+/// The most files of one package a bundle holds.
+const MAX_FILES: usize = 512;
+/// The most bytes of source one bundle holds.
+const MAX_BYTES: usize = 4194304;
+
+/// One package of the index: its newest version.
+pub struct Entry {
+    pub name: str;
+    pub version: str;
+    /// Its tree under `src/`.
+    pub archive: str;
+    /// What its code names its normal dependencies by, and the packages
+    /// they are: `specfun` and `special` for stats.
+    pub deps: List<(str, str)>;
+}
+
+/// The value of field `key` in `text` (`key: "value"`), or none.
+fn field(text: str, key: str) -> str | none {
+    let at = text.find(key + ": \"") ?? { return none; };
+    let rest = text[at + key.len() + 3:];
+    let end = rest.find("\"") ?? { return none; };
+    rest[:end]
+}
+
+/// A release's order, newer larger; none for one that does not parse.
+fn order(v: str) -> i64 | none {
+    let n = 0i64;
+    let k = 0;
+    for p in (v.split("-").next() ?? "").split(".") {
+        let x = try p.parse::<i64>() catch _ { return none; };
+        n = n * 100000i64 + x;
+        k += 1;
+    }
+    if k == 3 { n } else { none }
+}
+
+/// Whether `s` is a package name: lowercase letters, digits and `_`,
+/// a letter first.
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false; }
+    let first = true;
+    for c in s.chars() {
+        let ok = (c >= 'a' && c <= 'z') || c == '_' || (!first && c >= '0' && c <= '9');
+        if !ok { return false; }
+        first = false;
+    }
+    true
+}
+
+/// `name`'s entry in index text `index`: its newest version that is not
+/// yanked, or none.
+pub fn entry(index: str, name: str) -> Entry | none {
+    let best: Entry | none = none;
+    let best_order = -1i64;
+    for line in index.lines() {
+        if !line.starts_with(f"Package {{ name: \"{name}\",") { continue; }
+        if line.contains("yanked: true") { continue; }
+        let version = field(line, "version") ?? { continue; };
+        let archive = field(line, "archive") ?? { continue; };
+        if archive.len() != 64 || !archive.chars().all(|c: char| (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { continue; }
+        let o = order(version) ?? { continue; };
+        if o <= best_order { continue; }
+        best_order = o;
+        best = Entry { name: name, version: version, archive: archive, deps: deps_of(line) };
+    }
+    best
+}
+
+/// The normal dependencies of an index line: `{ name: "x", req: ..,
+/// kind: "normal", package: "y" }` each, `(x, y)`, y being x without
+/// `package`.
+fn deps_of(line: str) -> List<(str, str)> {
+    let out: List<(str, str)> = List::new();
+    let at = line.find("deps: [") ?? { return out; };
+    let rest = line[at + 7:];
+    let end = rest.find("]") ?? { return out; };
+    for d in rest[:end].split("}") {
+        let n = field(d, "name") ?? { continue; };
+        if (field(d, "kind") ?? "normal") != "normal" { continue; }
+        let p = field(d, "package") ?? n;
+        if valid_name(n) && valid_name(p) { out.push((n, p)); }
+    }
+    out
+}
+
+/// The `.nabi` files under `dir` (relative to `root`), into `out`;
+/// false past MAX_FILES or MAX_BYTES. Links are not followed.
+fn walk(root: str, dir: str, ref out: List<(str, str)>, ref bytes: usize) -> bool {
+    let names: List<str> = List::new();
+    for e in (try fs::read_dir(root + "/" + dir) catch _ { return true; }).results() {
+        let ent = try e.get() catch _ { continue; };
+        if ent.is_symlink() { continue; }
+        let n = ent.file_name();
+        if ent.is_dir() { names.push(n + "/"); } else if ent.is_file() && n.ends_with(".nabi") { names.push(n); }
+    }
+    names.sort();
+    for n in names {
+        if n.ends_with("/") {
+            if !walk(root, dir + "/" + n[:n.len() - 1], ref out, ref bytes) { return false; }
+            continue;
+        }
+        let path = dir + "/" + n;
+        let text = try fs::read_to_str(root + "/" + path) catch _ { continue; };
+        bytes += text.len();
+        if out.len() >= MAX_FILES || bytes > MAX_BYTES { return false; }
+        out.push((path, text));
+    }
+    true
+}
+
+/// The bundle of package `name` from the toolchain's packages at
+/// `store`: `{"name", "version", "root", "deps": [[as, package], ..],
+/// "files": {"src/lib.nabi": "..", ..}}`, or none when the store has no
+/// such package (or one too large to send).
+pub fn bundle(store: str, name: str) -> str | none {
+    if !valid_name(name) { return none; }
+    let index = try fs::read_to_str(store + "/index") catch _ { return none; };
+    let e = entry(index, name) ?? { return none; };
+    let root = f"{store}/src/{e.archive}";
+    let files: List<(str, str)> = List::new();
+    let bytes = 0usize;
+    if !walk(root, "src", ref files, ref bytes) {
+        eprintln(f"sources: {name} {e.version} is over {MAX_FILES} files or {MAX_BYTES} bytes; not sent");
+        return none;
+    }
+    if !files.iter().any(|f: (str, str)| f.0 == "src/lib.nabi") { return none; }
+    let deps: List<str> = List::new();
+    for (n, p) in e.deps { deps.push(f"[{quote(n)},{quote(p)}]"); }
+    let fs_json: List<str> = List::new();
+    for (p, t) in files { fs_json.push(f"{quote(p)}:{quote(t)}"); }
+    f"{{\"name\":{quote(name)},\"version\":{quote(e.version)},\"root\":\"src/lib.nabi\",\"deps\":[{deps.join(",")}],\"files\":{{{fs_json.join(",")}}}}}"
+}
+
+/// `s` as a JSON string.
+pub fn quote(s: str) -> str {
+    let digits = "0123456789abcdef";
+    let out = StrBuf::new();
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' { out.push_str("\\\""); }
+        else if c == '\\' { out.push_str("\\\\"); }
+        else if c == '\n' { out.push_str("\\n"); }
+        else if c == '\r' { out.push_str("\\r"); }
+        else if c == '\t' { out.push_str("\\t"); }
+        else if (c as u32) < 32u32 {
+            let n = (c as u32) as usize;
+            out.push_str("\\u00");
+            out.push_str(digits[n >> 4:(n >> 4) + 1]);
+            out.push_str(digits[n & 15:(n & 15) + 1]);
+        } else { out.push(c); }
+    }
+    out.push('"');
+    out.to_str()
+}
+
+#[cfg(test)]
+fn expect(ok: bool, what: str) {
+    if !ok { panic(what); }
+}
+
+/// The index gives the newest version that is not yanked, and its
+/// normal dependencies by the names its code uses.
+#[test]
+fn index_entries() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let c = "c".repeat(64);
+    let index = f"Package {{ name: \"stats\", version: \"0.1.9\", deps: [], archive: \"{a}\", yanked: false }}\n"
+        + f"Package {{ name: \"stats\", version: \"0.2.0\", deps: [{{ name: \"linalg\", req: \"^0.2\", kind: \"normal\" }}, {{ name: \"specfun\", req: \"^0.2\", kind: \"normal\", package: \"special\" }}, {{ name: \"plot\", req: \"^0.2\", kind: \"dev\" }}], archive: \"{b}\", yanked: false }}\n"
+        + f"Package {{ name: \"stats\", version: \"0.3.0\", deps: [], archive: \"{c}\", yanked: true }}\n"
+        + f"Package {{ name: \"statsx\", version: \"9.0.0\", deps: [], archive: \"{c}\", yanked: false }}\n";
+    let e = entry(index, "stats") ?? { panic("no stats"); };
+    expect(e.version == "0.2.0" && e.archive == b, e.version);
+    expect(e.deps.len() == 2 && e.deps[0].0 == "linalg" && e.deps[0].1 == "linalg" && e.deps[1].0 == "specfun" && e.deps[1].1 == "special", "deps");
+    expect(entry(index, "json") is none, "absent");
+    expect(!valid_name("../x") && !valid_name("A") && !valid_name("1a") && valid_name("csv2"), "names");
+}
+
+/// A bundle holds the package's .nabi files under src/, nothing else.
+#[test]
+fn bundles() {
+    let store = f"{std::env::temp_dir()}/nabi-playground-sources-{std::process::id()}";
+    let h = "d".repeat(64);
+    let root = f"{store}/src/{h}";
+    try fs::create_dir_all(root + "/src/value") catch e { panic(f"{e}"); };
+    try fs::create_dir_all(root + "/tests") catch e { panic(f"{e}"); };
+    try fs::write(store + "/index", f"Package {{ name: \"json\", version: \"0.2.0\", deps: [], archive: \"{h}\", yanked: false }}\n") catch e { panic(f"{e}"); };
+    try fs::write(root + "/src/lib.nabi", "pub mod value;\n/// \"q\"\n") catch e { panic(f"{e}"); };
+    try fs::write(root + "/src/value.nabi", "pub fn v() {}\n") catch e { panic(f"{e}"); };
+    try fs::write(root + "/src/value/more.nabi", "\n") catch e { panic(f"{e}"); };
+    try fs::write(root + "/src/notes.md", "x") catch e { panic(f"{e}"); };
+    try fs::write(root + "/tests/t.nabi", "x") catch e { panic(f"{e}"); };
+    let b = bundle(store, "json") ?? { panic("no bundle"); };
+    expect(b == "{\"name\":\"json\",\"version\":\"0.2.0\",\"root\":\"src/lib.nabi\",\"deps\":[],\"files\":{\"src/lib.nabi\":\"pub mod value;\\n/// \\\"q\\\"\\n\",\"src/value.nabi\":\"pub fn v() {}\\n\",\"src/value/more.nabi\":\"\\n\"}}", b);
+    expect(bundle(store, "yaml") is none && bundle(store, "../json") is none && bundle(store + "/none", "json") is none, "absent");
+    try fs::remove_dir_all(store) catch _ {};
+}

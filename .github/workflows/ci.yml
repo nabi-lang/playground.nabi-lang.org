@@ -43,6 +43,18 @@ jobs:
         with:
           pin: nabi.nabion
 
+      # The page's language server is the release's nabils for the
+      # browser: its tests run against the one of the pinned toolchain.
+      - name: Test the page's language server with the release's nabils.wasm
+        run: |
+          v=$(nabi --version | awk '{ print $2 }')
+          a=nabils-$v-wasm32.tar.gz
+          curl -fsSL --proto '=https' --retry 3 -O "https://github.com/nabi-lang/nabi/releases/download/v$v/$a"
+          curl -fsSL --proto '=https' --retry 3 -O "https://github.com/nabi-lang/nabi/releases/download/v$v/$a.sha256"
+          sha256sum -c "$a.sha256"
+          tar -xzf "$a" -C "$RUNNER_TEMP"
+          NABILS_WASM="$RUNNER_TEMP/nabils-$v-wasm32/nabils.wasm" npm test
+
       - name: Build with nabi build
         run: nabi build --release
 
