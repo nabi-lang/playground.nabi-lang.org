@@ -1,0 +1,41 @@
+// Minimization with the `optimize` package: Rosenbrock's banana valley,
+// written once over any number type so `autodiff` gives exact gradients.
+use autodiff::{HyperDual, Smooth, Var};
+use core::array::Vector;
+use optimize::{Options, Step};
+
+fn rosen<T: Smooth>(x: Vector<T>) -> T {
+    let a = x[1].clone() - x[0].clone() * x[0].clone();
+    let b = T::of(1.0) - x[0].clone();
+    a.clone() * a * 100.0 + b.clone() * b
+}
+
+fn main() throws {
+    let x0: Vector<f64> = [-1.2, 1.0];
+    let g = autodiff::grad(rosen::<Var>, x0);
+    println(f"f(x0) = {rosen::<f64>(x0):.2}, gradient ({g[0]:.1}, {g[1]:.1})");
+
+    // Record the path through a callback; `false` means keep going.
+    let (px, py): (List<f64>, List<f64>) = ([x0[0]], [x0[1]]);
+    let opts = Options { callback: |s: Step| -> bool { px.push(s.x[0]); py.push(s.x[1]); false } };
+    let m = try optimize::bfgs(rosen::<Var>, x0, opts);
+    println(f"BFGS: {m.status:?} at ({m.x[0]:.6}, {m.x[1]:.6}) after {m.iterations} steps, {m.nfev} evaluations");
+
+    // Without gradients, Nelder-Mead needs far more evaluations.
+    let n = try optimize::nelder_mead(rosen::<f64>, x0);
+    println(f"Nelder-Mead: {n.status:?} at ({n.x[0]:.6}, {n.x[1]:.6}) after {n.nfev} evaluations");
+
+    // Exact second derivatives: the Hessian at the minimum.
+    let h = autodiff::hessian(rosen::<HyperDual>, m.x);
+    println(f"Hessian there [[{h[0, 0]:.1}, {h[0, 1]:.1}], [{h[1, 0]:.1}, {h[1, 1]:.1}]]");
+
+    // The valley on a log scale, with the path BFGS took.
+    let (xs, ys) = (plot::linspace(-1.5, 1.5, 61), plot::linspace(-0.5, 1.5, 41));
+    let z: List<List<f64>> = ys.iter().map(|y| xs.iter().map(|x| (1.0 + rosen::<f64>([x, y])).log10()).collect()).collect();
+    let ax = plot::axes()
+        .contour(z, extent: (-1.5, 1.5, -0.5, 1.5))
+        .line(px, py).marker(plot::Marker::Circle).label("BFGS")
+        .xlabel("x").ylabel("y")
+        .title("Rosenbrock, log10(1 + f)");
+    display(ax);
+}

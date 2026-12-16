@@ -1,0 +1,39 @@
+// Word frequency: count the words of the Input box (or a sample text
+// when it is empty) in a `Dict`, then print the ten most common.
+const SAMPLE: str = "The quick brown fox jumps over the lazy dog.
+The dog sleeps; the fox does not.
+A fox, a dog, and the long summer day.
+Quick thinking wins the day, and the dog wins the bone!";
+
+// Lowercase a token and drop punctuation ("Dog," -> "dog").
+fn normalize(token: str) -> str {
+    let sb = StrBuf::new();
+    for c in token.chars() {
+        if c.is_alphanumeric() || c == '\'' { sb.push_str(c.to_lowercase()); }
+    }
+    sb.to_str()
+}
+
+fn main() throws {
+    let text = try io::stdin().read_to_str();
+    if text.trim().is_empty() {
+        println("(Input is empty: using the sample text)\n");
+        text = SAMPLE;
+    }
+
+    let counts: Dict<str, i32> = Dict::new();
+    let total = 0;
+    for token in text.split_whitespace() {
+        let w = normalize(token);
+        if w.is_empty() { continue; }
+        counts[w, default: 0] += 1;
+        total += 1;
+    }
+    println(f"{total} words, {counts.len()} distinct; top 10:");
+
+    // Most frequent first; ties alphabetically, so the order is stable.
+    let top = counts.sorted_by_key(|(w, c)| (-c, w)).take(10).to_list();
+    for (rank, (w, c)) in top.enumerate(start: 1) {
+        println(f"{rank:>2}. {w:<12} {c:>3} {"#".repeat(c.min(40) as usize)}");
+    }
+}

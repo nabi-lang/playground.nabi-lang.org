@@ -1,0 +1,74 @@
+// Sudoku by backtracking: place a digit, solve the rest, undo on
+// failure. `ref` lets `solve` change the board and the step counter.
+struct Board {
+    cells: [[u8; 9]; 9];   // 0 marks an empty cell
+}
+
+impl Board {
+    fn parse(text: str) -> Board {
+        let cells = [[0u8; 9]; 9];
+        let i = 0;
+        for c in text.chars() {
+            if c == '.' || c.is_ascii_digit() {
+                cells[i / 9][i % 9] = if c == '.' { 0 } else { (c as u32 - '0' as u32) as u8 };
+                i += 1;
+            }
+        }
+        Board { cells: cells }
+    }
+
+    // Can `d` go at (r, c) without a clash in its row, column or box?
+    fn allowed(self, r: usize, c: usize, d: u8) -> bool {
+        for k in 0..9 {
+            if self.cells[r][k] == d || self.cells[k][c] == d { return false; }
+            if self.cells[r / 3 * 3 + k / 3][c / 3 * 3 + k % 3] == d { return false; }
+        }
+        true
+    }
+
+    fn solve(ref self, ref steps: u64) -> bool {
+        for r in 0..9 {
+            for c in 0..9 {
+                if self.cells[r][c] != 0 { continue; }
+                for d in 1..=9 {
+                    if !self.allowed(r, c, d) { continue; }
+                    self.cells[r][c] = d;
+                    steps += 1;
+                    if self.solve(ref steps) { return true; }
+                    self.cells[r][c] = 0;   // backtrack
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Display for Board {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        for r in 0..9 {
+            if r > 0 && r % 3 == 0 { try f.write_str("------+-------+------\n"); }
+            for c in 0..9 {
+                if c > 0 && c % 3 == 0 { try f.write_str("| "); }
+                let v = self.cells[r][c];
+                try f.write_str(if v == 0 { ". " } else { f"{v} " });
+            }
+            try f.write_str("\n");
+        }
+    }
+}
+
+fn main() {
+    let board = Board::parse("
+        53..7.... 6..195... .98....6.
+        8...6...3 4..8.3..1 7...2...6
+        .6....28. ...419..5 ....8..79
+    ");
+    println(f"puzzle:\n{board}");
+    let steps = 0u64;
+    if board.solve(ref steps) {
+        println(f"solved after {steps} placements:\n{board}");
+    } else {
+        println("no solution");
+    }
+}

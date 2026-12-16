@@ -1,0 +1,48 @@
+// Strings: `str` is immutable UTF-8, `StrBuf` builds text piece by
+// piece, graphemes count what a reader sees, and format specifiers
+// lay out a table, your own `Display` type included.
+struct Price { cents: i64; }
+
+impl Display for Price {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        try f.write_str(f"${self.cents / 100}.{self.cents % 100:02}");
+    }
+}
+
+fn slug(title: str) -> str {
+    let b = StrBuf::new();
+    for w in title.words() {
+        if !b.is_empty() { b.push('-'); }
+        b.push_str(w.to_lowercase());
+    }
+    b.to_str()
+}
+
+fn main() {
+    let s = "hello, 세계";
+    println(f"{s.len()} bytes, {s.char_count()} chars, {s[0..5]}");
+    println(slug("Clear Rules, Free as a Butterfly!"));
+
+    let line = "  name = nabi  ".trim();
+    if let (k, v) = line.split_once(" = ") {
+        println(f"{k} -> {v.to_uppercase()} {v.replace("a", "4")} {"stressed".reversed()}");
+    }
+
+    let a = "caf\u{e9}";
+    let b = "cafe\u{301}";
+    println(f"{a == b} {a == b.normalize(Nfc)} {"Straße".eq_ignore_case("STRASSE")}");
+    let face = "e\u{301}🇰🇷👩\u{200D}💻";
+    println(f"{face.char_count()} chars, {face.grapheme_count()} graphemes");
+
+    let items = [("tea", 350, 2), ("croissant", 425, 1), ("jam", 1299, 3)];
+    println(f"{"item":<10}{"qty":>4}{"price":>10}");
+    let total = 0;
+    for (name, cents, qty) in items {
+        let p = Price { cents: cents * qty };
+        println(f"{name:<10}{qty:>4}{p:>10}");
+        total += cents * qty;
+    }
+    println(f"{"":-<24}");
+    println(f"{"total":<14}{Price { cents: total }:>10}");
+    println(f"{total=} {total:#x} {total:,} {0.075:.1%} {2.0 / 3.0:.3}");
+}

@@ -1,0 +1,31 @@
+// Differential equations with the `ode` package: a damped pendulum,
+// solved with dense output, an event at each swing through the bottom,
+// and the angle drawn with `plot`.
+use core::array::{Vector, linspace};
+use ode::{Direction, Event};
+
+fn main() throws {
+    let (g_over_l, damping) = (9.81, 0.3);
+    let pendulum = |_t: f64, y: Vector<f64>| -> Vector<f64> {
+        [y[1], -g_over_l * y[0].sin() - damping * y[1]]
+    };
+    // The angle falls through 0: one pass through the bottom per swing.
+    let bottom = Event { f: |_t: f64, y: Vector<f64>| -> f64 { y[0] }, direction: Direction::Falling };
+    let r = try ode::solve_ivp(pendulum, 0.0..12.0, [2.5, 0.0], rtol: 1e-8, atol: 1e-10, events: [bottom]);
+    println(f"{r.status:?} after {r.steps} steps, {r.nfev} evaluations");
+
+    let passes = r.t_events[0];
+    for i in 0..passes.len().min(4) {
+        println(f"pass {i + 1} at t = {passes[i]:.4} s, speed {r.y_events[0][i, 1]:.4} rad/s");
+    }
+
+    let ts: Vector<f64> = linspace(0.0, 12.0, 300);
+    let ys = (r.sol)(ts);
+    let ax = plot::axes()
+        .line(ts, ys[0, :]).label("angle [rad]")
+        .line(ts, ys[1, :]).label("speed [rad/s]")
+        .hline(0.0).dash(plot::Dash::Dotted)
+        .xlabel("time [s]")
+        .title("Damped pendulum");
+    display(ax);
+}

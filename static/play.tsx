@@ -178,9 +178,11 @@ diagBtn.addEventListener("click", () => {
 // main.nabi names them in <meta name="nabi-examples-off">.
 const OFF = new Set((document.querySelector<HTMLMetaElement>('meta[name="nabi-examples-off"]')?.content ?? "").split(","));
 const EXAMPLES: [file: string, label: string][] = [
-  "hello", "sums", "none", "errors", "iter", "structs", "input",
-  "json", "stats", "linalg", "plot", "units", "literals", "operators", "pipe",
-  "gen", "async", "using", "reflect", "derive", "error", "try",
+  "hello", "sums", "none", "errors", "iter", "structs", "traits", "strings",
+  "modules", "input", "words", "arrays", "json", "table", "stats", "linalg",
+  "plot", "ode", "signal", "optimize", "science", "units", "literals",
+  "operators", "pipe", "gen", "async", "using", "reflect", "derive", "gc",
+  "life", "sudoku", "bigint", "interpreter", "error", "try",
 ].filter((f) => !OFF.has(f)).map((f) => [f, T.examples[f] ?? f]);
 // "Code from the link" joins the list once there is such code.
 let hasLink = false;
