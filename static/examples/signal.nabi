@@ -1,0 +1,36 @@
+// Signal processing with the `signal` package: find the tone in a noisy
+// recording with an FFT, then clean it up with a zero-phase low-pass filter.
+use core::array::{Array, Vector};
+use signal::filter::{Band, butter, sosfiltfilt};
+use std::random::{Rng, Xoshiro256PlusPlus};
+
+fn main() throws {
+    // Two seconds of a 7 Hz tone in noise, sampled at 200 Hz.
+    let (fs, n) = (200.0, 400);
+    let rng = Xoshiro256PlusPlus::seed(42);
+    let noise: Vector<f64> = rng.normal_array([n], std: 0.6);
+    let t: Vector<f64> = Array::from_fn([n], |i: [usize; 1]| -> f64 { (i[0] as f64) / fs });
+    let clean = t.map(|v: f64| -> f64 { (2.0 * f64::PI * 7.0 * v).sin() });
+    let x = clean .+ noise;
+
+    // The strongest bin of the spectrum is the tone.
+    let mag = signal::abs(try signal::rfft(x));
+    let freqs = try signal::fft::rfftfreq(n, d: 1.0 / fs);
+    let peaks = try signal::find_peaks(mag, height: 0.5 * (mag.max() ?? 0.0));
+    for i in peaks.indices {
+        println(f"peak at {freqs[i]:.1} Hz, amplitude {2.0 * mag[i] / (n as f64):.2}");
+    }
+
+    // A 4th-order Butterworth low-pass at 15 Hz, run forwards and back.
+    let sos = try butter(4, Band::Lowpass(15.0), fs: fs);
+    let y = try sosfiltfilt(sos, x);
+    let rms = |v: Vector<f64>| -> f64 { (v.map(|e: f64| -> f64 { e * e }).sum() / (n as f64)).sqrt() };
+    println(f"error against the clean tone: {rms(x .- clean):.3} before, {rms(y .- clean):.3} after");
+
+    let wave = plot::axes()
+        .line(t, x).label("noisy").alpha(0.4)
+        .line(t, y).label("filtered")
+        .xlabel("time [s]").title("7 Hz tone, 15 Hz low-pass");
+    let spectrum = plot::line(freqs, mag).xlabel("frequency [Hz]").title("|FFT|");
+    display((wave / spectrum).size(640.0, 520.0));
+}

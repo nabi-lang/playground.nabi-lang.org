@@ -1,0 +1,39 @@
+// Data with the `csv` and `table` packages: read typed rows from CSV text
+// (the Input box, or a sample when it is empty), make a table, then group
+// and aggregate. Input uses the sample's header.
+use table::{col, count, desc, max, mean, sum};
+
+#[derive(csv::Csv, table::Record)]
+struct Day {
+    city: str;
+    month: str;
+    temp: f64;
+    rain: f64 | none;    // an empty field is none, a null in the table
+}
+
+const SAMPLE: str = "city,month,temp,rain
+Seoul,Jan,-2.4,17.8
+Seoul,Jul,25.7,414.4
+Busan,Jan,3.2,31.2
+Busan,Jul,25.0,256.2
+Daegu,Jan,0.6,17.6
+Daegu,Jul,26.4,
+Jeju,Jan,6.1,64.6
+Jeju,Jul,27.0,183.8
+";
+
+fn main() throws {
+    let lines: List<str> = [];
+    try for line in io::stdin().lines() { lines.push(line); }
+    let text = if lines.join("").trim().is_empty() { SAMPLE } else { lines.join("\n") };
+
+    let days = try csv::from_str(text).decode::<Day>().collect::<List<Day>>();
+    let t = table::record_table(days);
+    println(t);
+
+    let by_city = try (try t.group_by(["city"]))
+        .agg([mean("temp"), max("temp").named("warmest"), sum("rain").named("total_rain"), count()]);
+    println(try by_city.sort([desc("total_rain")]));
+    println("months with over 100 mm of rain:");
+    println(try t.filter(col("rain") .> 100.0));
+}

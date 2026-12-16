@@ -1,0 +1,43 @@
+// Modules: `mod util;` makes util.nabi (the second file here) a module.
+// Only its `pub` items are visible from main, reached by path or `use`.
+mod util;
+
+use util::text::wrap as bracket;
+use util::{Counter, shout};
+
+fn main() {
+    let c = Counter::new("visits");
+    c.add(3);
+    c.add(4);
+    println(f"{c.name}: {c.total()}");
+
+    println(shout("hello"));
+    println(bracket("nabi"));
+    println(f"limit {util::LIMIT}, clamp 120 -> {util::clamp(120)}");
+}
+-- util.nabi --
+// Items without `pub` stay private to this file's module.
+pub const LIMIT: i32 = 100;
+
+pub struct Counter {
+    pub name: str;
+    count: i32;
+}
+
+impl Counter {
+    pub fn new(name: str) -> Counter { Counter { name: name, count: 0 } }
+    pub fn add(ref self, n: i32) { self.count = clamp(self.count + n); }
+    pub fn total(self) -> i32 { self.count }
+}
+
+pub fn clamp(n: i32) -> i32 { if n > LIMIT { LIMIT } else { n } }
+
+pub fn shout(s: str) -> str { s.to_uppercase() + exclaim() }
+
+fn exclaim() -> str { "!" }
+
+pub mod text {
+    use sup::LIMIT;
+
+    pub fn wrap(s: str) -> str { f"[{s}] ({s.len()}/{LIMIT})" }
+}

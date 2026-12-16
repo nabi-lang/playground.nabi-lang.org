@@ -1,0 +1,29 @@
+// A short tour of three science packages: a spline through measured
+// points (`interpolate`), a rotation and a ray hit in 3-D (`spatial`),
+// and functions from the textbooks (`special`).
+use spatial::{Aabb, Quat, Ray, Vec3};
+
+fn main() throws {
+    // Hourly temperatures; the spline reads between them and finds the peak.
+    let hours = [6.0, 9.0, 12.0, 15.0, 18.0, 21.0];
+    let temps = [14.2, 18.9, 24.1, 25.3, 21.0, 16.8];
+    let s = try interpolate::cubic_spline(hours, temps);
+    let peaks = s.derivative(1).roots();
+    for h in peaks {
+        println(f"warmest at {h:.2} h: {s(h):.2} °C");
+    }
+    println(f"at 10:30, {s(10.5):.2} °C; mean over 6-21 h {s.integrate(6.0..21.0) / 15.0:.2} °C");
+
+    // Turn a vector a quarter turn about y, then shoot a ray at a box.
+    let q = Quat::from_rotation_y(f32::PI / 2.0);
+    let v = q * Vec3::X;
+    println(f"x turned a quarter about y: ({v.x:.3}, {v.y:.3}, {v.z:.3})");
+    let box = Aabb::new(Vec3::new(-1.0, -1.0, -6.0), Vec3::new(1.0, 1.0, -4.0));
+    let ray = Ray::new(Vec3::ZERO, -Vec3::Z);
+    println(f"the ray hits the box {ray.intersect_aabb(box):?} units away");
+
+    // Γ(1/2)² is π, Φ gives normal probabilities, J₀ is zero at 2.4048.
+    println(f"Γ(1/2)² = {special::gamma(0.5) ** 2:.12}");
+    println(f"P(|Z| < 1.96) = {special::ndtr(1.96) - special::ndtr(-1.96):.4}");
+    println(f"J₀ at 0, 1, 2.4048: {special::j0(0.0):.4}, {special::j0(1.0):.4}, {special::j0(2.4048):.1e}");
+}

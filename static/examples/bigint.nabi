@@ -1,0 +1,43 @@
+// Big integers: `int` has no size limit. Factorials and Fibonacci
+// numbers far past 64 bits, and where `i64` gives up.
+fn factorial(n: i64) -> int {
+    let acc: int = 1;
+    for k in 2..=n { acc = acc * int::from(k); }
+    acc
+}
+
+// n! in i64, or none once it overflows.
+fn factorial_i64(n: i64) -> i64 | none {
+    let acc = 1;
+    for k in 2..=n { acc = acc.checked_mul(k)?; }
+    acc
+}
+
+fn fib(n: i64) -> int {
+    let (a, b): (int, int) = (0, 1);
+    for _ in 0..n { (a, b) = (b, a + b); }
+    a
+}
+
+fn digit_sum(x: int) -> i64 {
+    f"{x}".chars().fold(0, |s, c| s + (c as i64 - '0' as i64))
+}
+
+fn main() {
+    for n in 19..=21 {
+        match factorial_i64(n) {
+            v: i64 => println(f"{n}! = {v} (fits in i64)"),
+            none => println(f"{n}! = {factorial(n)} (too big for i64)"),
+        }
+    }
+
+    let f100 = factorial(100);
+    let text = f"{f100}";
+    println(f"100! = {text[:20]}...{text[-10:]}");
+    println(f"  {text.len()} digits, digit sum {digit_sum(f100)}, {f100.bit_length()} bits");
+
+    println(f"fib(100) = {fib(100)}");
+    println(f"fib(300) = {fib(300)}");
+    println(f"2^128    = {int::from(2).pow(128)}");
+    println(f"100! / 98! = {f100 / factorial(98)}");
+}

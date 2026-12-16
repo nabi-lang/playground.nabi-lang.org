@@ -1,0 +1,76 @@
+// Traits and generics: a trait with a default method, bounds and
+// `where`, an associated type, `some Trait` in and out, and a
+// generic struct with its own impl.
+trait Shape {
+    fn name(self) -> str;
+    fn area(self) -> f64;
+    fn describe(self) -> str { f"{self.name()} with area {self.area():.2}" }
+}
+
+struct Circle { r: f64; }
+struct Rect { w: f64; h: f64; }
+
+impl Shape for Circle {
+    fn name(self) -> str { "circle" }
+    fn area(self) -> f64 { 3.14159 * self.r * self.r }
+}
+
+impl Shape for Rect {
+    fn name(self) -> str { "rect" }
+    fn area(self) -> f64 { self.w * self.h }
+}
+
+fn bigger<A: Shape, B: Shape>(a: A, b: B) -> str {
+    if a.area() > b.area() { a.name() } else { b.name() }
+}
+
+fn show(s: some Shape) { println(s.describe()); }
+
+// A container picks its element type once, as `Item`.
+trait Container {
+    type Item;
+    fn get(self, i: usize) -> Item | none;
+}
+
+struct Stack<T> { items: List<T>; }
+
+impl<T> Stack<T> {
+    fn new() -> Stack<T> { Stack { items: [] } }
+    fn push(ref self, x: T) { self.items.push(x); }
+    fn pop(ref self) -> T? { self.items.pop() }
+}
+
+impl<T> Container for Stack<T> {
+    type Item = T;
+    fn get(self, i: usize) -> T? { self.items.get(i) }
+}
+
+fn first_two<C: Container>(c: C) -> str
+where
+    C::Item: Display,
+{
+    let out = StrBuf::new();
+    for i in 0..2 {
+        match c.get(i) {
+            none => out.push_str(" -"),
+            x => out.push_str(f" {x}"),
+        }
+    }
+    out.to_str()
+}
+
+fn countdown(n: i32) -> some Iterator<Item = i32> { (1..=n).rev() }
+
+fn main() {
+    show(Circle { r: 1.0 });
+    show(Rect { w: 2.0, h: 3.0 });
+    println(f"bigger: {bigger(Circle { r: 1.0 }, Rect { w: 2.0, h: 3.0 })}");
+
+    let s: Stack<str> = Stack::new();
+    s.push("a");
+    s.push("b");
+    s.push("c");
+    println(f"popped {s.pop():?}, first two:{first_two(s)}");
+
+    println(f"countdown: {countdown(5).to_list():?}");
+}

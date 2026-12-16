@@ -1,0 +1,95 @@
+// A tiny calculator language: a tokenizer, a recursive-descent parser
+// that builds a sum-type AST, and a `match` evaluator with `let`.
+// Type your own lines in the Input box to run them instead.
+enum Expr {
+    Num(f64),
+    Var(str),
+    Neg(List<Expr>),
+    Bin(str, List<Expr>),
+}
+
+fn tokenize(src: str) -> List<str> {
+    let s = src;
+    for op in ["+", "-", "*", "/", "^", "(", ")", "="] { s = s.replace(op, f" {op} "); }
+    s.split_whitespace().to_list()
+}
+
+// Operators by binding strength, loosest first.
+const LEVELS: [str; 3] = ["+-", "*/", "^"];
+
+struct Parser { toks: List<str>; pos: usize = 0; }
+
+impl Parser {
+    fn peek(self) -> str { self.toks.get(self.pos) ?? "" }
+    fn next(ref self) -> str { self.pos += 1; self.toks.get(self.pos - 1) ?? "" }
+
+    fn binary(ref self, level: usize) throws (str) -> Expr {
+        if level == LEVELS.len() { return try self.atom(); }
+        let e = try self.binary(level + 1);
+        while self.peek().len() == 1 && LEVELS[level].contains(self.peek()) {
+            let op = self.next();
+            e = Expr::Bin(op, [e, try self.binary(level + 1)]);
+        }
+        e
+    }
+
+    fn atom(ref self) throws (str) -> Expr {
+        let t = self.next();
+        if t == "-" { return Expr::Neg([try self.atom()]); }
+        if t == "(" {
+            let e = try self.binary(0);
+            if self.next() != ")" { throw "missing `)`"; }
+            return e;
+        }
+        if let n: f64 = try? t.parse::<f64>() { return Expr::Num(n); }
+        if t.is_empty() || !t.chars().all(|c| c.is_alphanumeric()) { throw f"expected a value, found `{t}`"; }
+        Expr::Var(t)
+    }
+}
+
+fn eval(e: Expr, env: Dict<str, f64>) throws (str) -> f64 {
+    match e {
+        Num(n) => n,
+        Var(name) => env.get(name) ?? throw f"unknown name `{name}`",
+        Neg(x) => -(try eval(x[0], env)),
+        Bin(op, xs) => {
+            let a = try eval(xs[0], env);
+            let b = try eval(xs[1], env);
+            match op {
+                "+" => a + b,
+                "-" => a - b,
+                "*" => a * b,
+                "/" => if b == 0.0 { throw "division by zero" } else { a / b },
+                _ => a ** b,
+            }
+        },
+    }
+}
+
+// `let name = expr` binds a name; any other line is printed.
+fn run(line: str, env: Dict<str, f64>) throws (str) -> str {
+    let toks = tokenize(line);
+    let name: str | none = none;
+    if toks.len() > 2 && toks[0] == "let" && toks[2] == "=" {
+        name = toks[1];
+        toks = toks[3:].to_list();
+    }
+    let p = Parser { toks: toks };
+    let v = try eval(try p.binary(0), env);
+    if p.pos < toks.len() { throw f"unexpected `{toks[p.pos]}`"; }
+    if let n: str = name { env[n] = v; return f"{n} = {v}"; }
+    f"{v}"
+}
+
+fn main() throws {
+    let lines: List<str> = [];
+    try for l in io::stdin().lines() { if !l.trim().is_empty() { lines.push(l); } }
+    if lines.is_empty() {
+        lines = ["let r = 2", "let area = 3.14159 * r ^ 2", "area / (1 + 2) * -3", "10 / (5 - 5)", "x + 1", "(4 + 1"];
+    }
+    let env: Dict<str, f64> = Dict::new();
+    for line in lines {
+        let out = try { try run(line, env) } catch e { f"error: {e}" };
+        println(f"> {line}\n  {out}");
+    }
+}

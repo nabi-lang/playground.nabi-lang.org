@@ -1,0 +1,36 @@
+// Arrays: `Array<T, N>` slices NumPy style, assigns to a selection,
+// broadcasts dot operators, fills missing values and reduces along an
+// axis. `Simd` says where the vector instructions go.
+use core::array::{Array, Matrix, Vector};
+use core::simd::f32x4;
+
+fn main() {
+    // Daily highs: one row per city, one column per day; none = no reading.
+    let raw: Array<f64 | none, 2> = Array::from_list(
+        [21.0, 23.5, none, 24.0, 22.0, 19.0, 18.5, 20.0, none, 21.5, 30.0, 31.0, 29.5, 32.0, 33.5],
+        [3, 5],
+    );
+    let t: Matrix<f64> = raw .?? 22.0;
+    println(f"shape {t.shape():?}, day 1 {t[:, 0]:?}, last city {t[-1]:?}");
+    println(f"every other day, cities 1..: {t[1:, ::2]:?}");
+
+    let mean = t.mean_along(1);
+    println(f"means {mean:?}, hottest day per city {t.argmax_along(1):?}");
+
+    // Subtract each city's mean from its row: a (3, 1) column broadcasts.
+    let dev = t .- mean[:, none];
+    println(f"max deviation {dev.max() ?? 0.0:.2}, days above 30: {(t .> 30.0).count()}");
+
+    let capped = t.copy();
+    capped[capped .> 31.0] = 31.0;
+    println(f"capped at 31: {capped[2]:?}, in F: {t[1] .* 9.0 ./ 5.0 .+ 32.0:?}");
+
+    let x: Vector<f64> = num::linspace(0.0, 1.0, 5) |> Array::from;
+    let y: Vector<f64> = Array::zeros([5]);
+    y .= x .** 2.0 .- x;
+    println(f"x^2 - x = {y:?}, sum {y.sum()}");
+
+    let a = f32x4::from_array([1.0, 2.0, 3.0, 4.0]);
+    let b = f32x4::splat(0.5);
+    println(f"simd: {a * b + b:?}, sum {(a * b).reduce_sum()}");
+}

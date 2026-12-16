@@ -1,0 +1,36 @@
+// GC pauses in a game loop: `gc::Frame` asks for ~1 ms pauses, holds
+// minor collections back during a frame's work and runs them in the
+// idle time `end` is given. Prints a summary of 120 frames.
+use bare::gc;
+
+struct Particle { x: f64; y: f64; }
+
+fn main() {
+    let frame = gc::Frame::new(1.0);   // also sets gc::set_pause_goal(1.0)
+    let (pauses, collected, over, worst_ns, bytes) = (0u64, 0, 0, 0u64, 0u64);
+    let drawn = 0;
+
+    for f in 0..120 {
+        frame.begin();
+        // A frame's garbage: fresh particles and labels, dead by its end.
+        let sparks: List<Particle> = [];
+        for i in 0..500 {
+            let a = (f * 500 + i) as f64 * 0.01;
+            sparks.push(Particle { x: a.cos(), y: a.sin() });
+        }
+        let labels: List<str> = sparks.map(|p| f"({p.x:.2}, {p.y:.2})").to_list();
+        drawn += labels.len();
+
+        let g = frame.end(8.0);        // 8 ms left before the next frame
+        pauses += g.pauses;
+        bytes += g.allocated;
+        if g.max_pause_ns > worst_ns { worst_ns = g.max_pause_ns; }
+        if g.collected { collected += 1; }
+        if g.over_budget { over += 1; }
+    }
+    gc::set_pause_goal(0.0);
+
+    println(f"120 frames, {drawn} labels drawn, {bytes / 120 / 1024} KiB allocated per frame");
+    println(f"{pauses} pauses, {collected} minor collections in idle time");
+    println(f"longest pause {worst_ns as f64 / 1e6:.3} ms, {over} frames over the 1 ms budget");
+}
