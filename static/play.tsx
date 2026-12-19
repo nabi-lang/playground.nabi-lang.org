@@ -184,11 +184,16 @@ const EXAMPLES: [file: string, label: string][] = [
   "operators", "pipe", "gen", "async", "using", "reflect", "derive", "gc",
   "life", "sudoku", "bigint", "interpreter", "error", "try",
 ].filter((f) => !OFF.has(f)).map((f) => [f, T.examples[f] ?? f]);
+// Whole programs from nabi's examples/, copied by scripts/sync-examples.ts
+// at the ref in nabi-examples.rev.
+const PROGRAMS: [file: string, label: string][] = [
+  "args-derive", "game-loop", "orbit", "curve-fit", "mandelbrot",
+].filter((f) => !OFF.has(f)).map((f) => [f, T.examples[f] ?? f]);
 // "Code from the link" joins the list once there is such code.
 let hasLink = false;
-const drawExamples = (): void => render(<Examples list={EXAMPLES} link={hasLink} />, pick);
+const drawExamples = (): void => render(<Examples list={EXAMPLES} programs={PROGRAMS} link={hasLink} />, pick);
 drawExamples();
-const NAMES = new Set(EXAMPLES.map(([file]) => file));
+const NAMES = new Set([...EXAMPLES, ...PROGRAMS].map(([file]) => file));
 
 const store = {
   get(k: string): string | null { try { return localStorage.getItem(k); } catch { return null; } },
@@ -258,7 +263,8 @@ async function showExample(name: string): Promise<void> {
   editor.setReadOnly(true);
   try { orig = await exampleText(name); } catch { say(T.down, "bad"); return; } finally { editor.setReadOnly(false); }
   show(store.get(`play.ex.${name}`) ?? orig, name);
-  if (name === "input" && !stdinEd.value.trim()) { setStdin(SAMPLE_INPUT); stdinOpen(true); }
+  const sample = SAMPLE_INPUT[name];
+  if (sample && !stdinEd.value.trim()) { setStdin(sample); stdinOpen(true); }
   run(true);
 }
 pick.addEventListener("change", async () => {
@@ -534,7 +540,11 @@ optLabels();
 const stdinBtn = $<HTMLButtonElement>("stdin-btn");
 const stdinBox = $("stdin-box");
 const stdinEd = $<HTMLTextAreaElement>("stdin");
-const SAMPLE_INPUT = "3\n4.5\n10\n";
+// What an example that reads stdin is given when the box is empty.
+const SAMPLE_INPUT: Record<string, string> = {
+  input: "3\n4.5\n10\n",
+  "args-derive": "Clear rules,\nfree as a butterfly.\n",
+};
 function stdinOpen(on: boolean): void {
   stdinBox.classList.toggle("open", on);
   (stdinBox.firstElementChild as HTMLElement).inert = !on;

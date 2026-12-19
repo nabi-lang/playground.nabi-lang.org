@@ -24,6 +24,7 @@
   "include": [
     "static/**/*.ts",
     "static/**/*.tsx",
+    "scripts/**/*.ts",
     "web/js/globals.d.ts"
   ]
 }

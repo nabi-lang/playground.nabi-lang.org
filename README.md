@@ -11,6 +11,7 @@ Source for https://playground.nabi-lang.org, the browser playground for Nabi. Th
 - The page is in English at `/`, in Korean at `/ko`, in Simplified Chinese at `/zh-hans` and in Traditional Chinese (as written in Taiwan) at `/zh-hant`, each with its share pages and examples (`/zh-hans/p/<id>`, `/zh-hant#example=<name>`): `src/lang.nabi` translates the markup, `static/ui/text.ts` holds the script's words (CodeMirror's own among them), and the language menu lists all four, keeping the address's `#fragment`. The Chinese text follows the docs' glossary (`docs/i18n/glossary-zh.md` in nabi-lang/docs); the name Nabi Playground stays in English there. The docs' Korean pages link their Run buttons to `/ko`, and the kit's footer links each language's page.
 - The page keeps the visitor's code in the browser's `localStorage` (edits to each example too, until Reset example). The server keeps source only when Share asks it to: `POST /api/share` stores it under `PLAY_SHARES` as `<id>.nabi`, the id being the first 50 bits of its SHA-256 in base32, and `/p/<id>` opens the page with it. A stored file is never rewritten, compiled or run by the server. When the server cannot store it, Share puts the deflated source in the link's `#code=` fragment instead (`#src=`, plain base64url, in browsers without deflate-raw).
 - An example has its own address, `/#example=<name>` (its file name in `static/examples/`, without `.nabi`). A link's or a share's address lasts until the first edit; then the address goes back to `/`. The picker leaves out an example that uses a package the server does not have (`PLAY_DEPS`, `PLAY_PACKAGES`).
+- Under Programs from nabi/examples, the picker also has the example packages of nabi-lang/nabi that run in the browser (args-derive, game-loop, orbit, curve-fit, mandelbrot), each one program of its `src/` files (see Examples from nabi). nabi's examples/README.md links each to its `/#example=<name>`.
 - A program travels as one text: `main.nabi`'s code, then each other file after a `-- util.nabi --` line. A one-file program is its code as before, so old `/p/<id>` and `#code=` links open unchanged; share links and `#code=` links keep every file.
 - The toolchain picker (shown when the server has more than one, `PLAY_TOOLCHAINS`) picks the release that compiles and runs the program, and whose language server checks it, among the installed releases of the current series (`0.2.3`, `0.2.2`, ...; an older series is never offered, as its programs read differently); the newest is the default. A link keeps a choice other than the default as `&toolchain=0.2.2`; a release the server no longer has falls back to the newest.
 - The tabs over the output show the compiler's stages for the program as it is: expanded source, macro expansions, HIR, MIR, the wasm's assembly and its listing (`POST /api/emit`), at the level and toolchain picked.
@@ -60,6 +61,18 @@ node scripts/sync-grammar.mjs                # build at the pinned commit
 node scripts/sync-grammar.mjs --from ../nabi-syntax   # from a checkout, pinning its HEAD
 node scripts/sync-grammar.mjs --check        # fail if static/ts/ differs
 ```
+
+## Examples from nabi
+
+`scripts/sync-examples.ts` copies the example packages listed in it from nabi's `examples/` into `static/examples/`, at the ref (a release tag or a commit) in `nabi-examples.rev`: `src/main.nabi`, then each other module after a `-- path --` line, leaving out the `#[cfg(test)]` modules (`tests.nabi`, `benches.nabi`). Change them in nabi, then sync:
+
+```bash
+node scripts/sync-examples.ts                       # copy at the pinned ref
+node scripts/sync-examples.ts --from ../nabi        # from a checkout, pinning its HEAD
+node scripts/sync-examples.ts --check               # fail if static/examples/ differs
+```
+
+A new one also needs its labels in `static/ui/text.ts` and its place in `PROGRAMS` in `static/play.tsx`.
 
 ## Web kit
 
