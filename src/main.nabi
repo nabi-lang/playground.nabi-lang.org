@@ -1353,10 +1353,13 @@ fn font_resp(path: str) -> Resp | none {
 /// The pages' shared markup, from the kit's chrome: each
 /// `<!--web:name-->` placeholder replaced.
 fn fill(html: str, l: Lang) -> str {
-    let docs = if l.is_en() { "https://docs.nabi-lang.org/latest" } else { "https://docs.nabi-lang.org/latest/" + l.slug() };
-    let sites = chrome::Sites { home: "https://nabi-lang.org", docs: docs, registry: "https://packages.nabi-lang.org", playground: lang::path_in("/", l), current: "playground" };
+    // The main nav as on every Nabi site, in the header when there is
+    // room, else in the More menu (play.css).
+    let main = chrome::main_abs("https://nabi-lang.org", "https://docs.nabi-lang.org/latest", "https://packages.nabi-lang.org", "https://playground.nabi-lang.org", l, "playground");
+    main.playground = lang::path_in("/", l);
+    let nav = chrome::main_nav(main, l, " class=\"nav sites\"");
     let lost = chrome::not_found(l.words().not_found, lang::words(l).no_page, [(lang::path_in("/", l), lang::words(l).back)]);
-    html.replace("<!--web:fonts-->\n", chrome::fonts_for("/", l)).replace("<!--web:theme-button-->", chrome::theme_button_for(l)).replace("<!--web:header-sites-->", chrome::header_sites_for(sites, l)).replace("<!--web:credits-->", f"<span>{chrome::LICENSE}</span> · {chrome::MADE_BY}").replace("<!--web:social-->", chrome::SOCIAL).replace("<!--web:legal-->", chrome::legal_links_with(l, "playground.nabi-lang.org")).replace("<!--web:theme-seg-->", chrome::theme_seg_for(l)).replace("<!--web:not-found-->", lost).replace("<!--web:wordmark-->", chrome::wordmark("Nabi"))
+    html.replace("<!--web:fonts-->\n", chrome::fonts_for("/", l)).replace("<!--web:theme-button-->", chrome::theme_button_for(l)).replace("<!--web:main-nav-->", nav).replace("<!--web:credits-->", f"<span>{chrome::LICENSE}</span> · {chrome::MADE_BY}").replace("<!--web:social-->", chrome::SOCIAL).replace("<!--web:legal-->", chrome::legal_links_with(l, "playground.nabi-lang.org")).replace("<!--web:theme-seg-->", chrome::theme_seg_for(l)).replace("<!--web:not-found-->", lost).replace("<!--web:wordmark-->", chrome::wordmark("Nabi"))
             .replace("<!--web:icons-->\n", chrome::icons("/"))
 }
 
@@ -1839,7 +1842,8 @@ fn compile_errors_are_answers() {
     expect(css.headers[0] == "Content-Type: text/css; charset=utf-8" && css.body.len() > 0, "kit file");
     expect(kit_resp("/theme.js") is Resp && kit_resp("/play.js") is none, "kit names only");
     expect(body_of(page).contains("class=\"seg\"") && body_of(page).contains("class=\"social\""), "menu");
-    expect(body_of(page).contains("<nav class=\"nav sites\"") && body_of(page).contains("<span>MIT OR Apache-2.0</span> · <span>© 2026"), "header sites, credits");
+    expect(body_of(page).contains("<nav class=\"nav sites\" aria-label=\"Main\"><a href=\"https://docs.nabi-lang.org/latest/learn\">Guide</a>") && body_of(page).contains("<span>MIT OR Apache-2.0</span> · <span>© 2026"), "main nav, credits");
+    expect(body_of(page).contains("<a href=\"https://packages.nabi-lang.org\">Packages</a><a href=\"https://nabi-lang.org/download\">Download</a>"), "main nav items");
 
     let lost = not_found(cfg, "/nope");
     expect(lost.status == 404 && body_of(lost).contains("Back to the playground") && body_of(lost).contains("<div class=\"lost\">") && !body_of(lost).contains("<!--web:"), "404 page");

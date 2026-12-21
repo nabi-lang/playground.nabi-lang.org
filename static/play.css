@@ -68,7 +68,8 @@ select.tb.mono { font-size: 12px; }
   pointer-events: none;
 }
 
-/* The Nabi sites: in the header when there is room, else in the menu. */
+/* The main nav every Nabi site shares: in the header when there is
+   room, else in the menu, two columns. */
 .hdr .sites { margin-left: auto; flex-wrap: nowrap; }
 .ver { white-space: nowrap; }
 .ib.theme, .more > summary { width: 32px; height: 32px; flex: none; }
@@ -111,7 +112,7 @@ select.tb.mono { font-size: 12px; }
 .more .menu p { margin: 0; }
 .more .menu p a { color: var(--ink-2); }
 .more .menu .mono { font-size: 12px; }
-.more .menu .sites { margin: 0 0 2px -10px; }
+.more .menu .sites { display: none; grid-template-columns: repeat(2, max-content); gap: 2px 4px; margin: 0 0 2px -10px; }
 .more .menu .seg { margin: 0; }
 .more .menu .social { margin-left: -6px; }
 
@@ -313,23 +314,24 @@ select.tb.mono { font-size: 12px; }
 .em .out { flex: 2 1 0; min-height: 64px; border-top: 1px solid var(--line); background: var(--term); }
 
 /* 404: the header, then the body every Nabi site shares (nabi.css). */
-.nf .hdr .sites { margin-left: auto; }
+.nf .hdr .in > .sites { display: flex; margin-left: auto; }
 .nf-main { flex: 1; width: 100%; max-width: 1160px; margin: 0 auto; padding: 32px 24px; box-sizing: border-box; }
 
-/* The sites go into the menu, then the release. */
-@media (max-width: 1320px) {
+/* The release goes to the menu, then the nav. */
+@media (max-width: 1760px) {
+  .ver { display: none; }
+}
+@media (max-width: 1600px) {
   .hdr .in > .sites { display: none; }
-  .ver { margin-left: auto; }
+  .more .menu .sites { display: grid; }
+  .hdr .lang-menu { margin-left: auto; }
 }
-@media (min-width: 1321px) {
-  .menu .sites { display: none; }
-}
-/* With a toolchain picker the toolbar is wider: the sites go to the
+/* With a toolchain picker the toolbar is wider: the nav goes to the
    menu sooner, and the picker says the release. */
 .hdr .in:has(#toolchain) > .ver { display: none; }
-@media (max-width: 1500px) {
+@media (max-width: 1760px) {
   .hdr .in:has(#toolchain) > .sites { display: none; }
-  .hdr .in:has(#toolchain) .menu .sites { display: flex; }
+  .hdr .in:has(#toolchain) .more .menu .sites { display: grid; }
   .hdr .in:has(#toolchain) > .lang-menu { margin-left: auto; }
 }
 @media (max-width: 1080px) {
@@ -362,7 +364,7 @@ select.tb.mono { font-size: 12px; }
   /* About a screen under the toolbar, scrolling inside, so Run can
      bring all of it into view and long output stays in its pane. */
   .out-pane { height: max(320px, 78vh); height: max(320px, 78svh); }
-  .nf .hdr .in > .sites { display: flex; order: 3; flex-basis: 100%; margin: 0 0 0 -10px; }
+  .nf .hdr .in > .sites { display: flex; order: 3; flex-basis: 100%; flex-wrap: wrap; margin: 0 0 0 -10px; }
   .nf .ib.theme { margin-left: auto; }
   .nf-main { padding: 24px 16px; }
 }
