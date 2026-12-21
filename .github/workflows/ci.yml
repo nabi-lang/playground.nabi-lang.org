@@ -58,6 +58,9 @@ jobs:
       - name: Build with nabi build
         run: nabi build --release
 
+      - name: Check formatting
+        run: nabi fmt --check
+
       - name: Run nabi test
         run: nabi test
 
